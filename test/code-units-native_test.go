@@ -3,8 +3,12 @@ package codeunits
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	r "gopurs/output/gopurs_runtime"
+	"math/rand"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -79,7 +83,7 @@ func TestCodeUnitsAgainstJavaScript(t *testing.T) {
 			input := decodeHex(t, c.Input)
 			justS := func(s string) any { return s }
 			justI := func(i int) any { return i }
-			check(t, "length", Length(input), c.Length)
+			check(t, "length", Length(r.Str(input)), c.Length)
 			check(t, "toChar", maybeStringHex(_ToChar(justS, nil, input)), c.Char)
 			check(t, "unsafe char", callUnsafe(func() any { return Char(input) }), c.UnsafeChar)
 			chars := ToCharArray(input)
@@ -92,7 +96,7 @@ func TestCodeUnitsAgainstJavaScript(t *testing.T) {
 			check(t, "countPrefix", CountPrefix(func(s string) bool { return s != "x" }, input), c.CountPrefix)
 			// CoreFn.Json.decodeLiteral checks UTF-16 length before taking the first Char.
 			var literal any
-			if Length(input) == 1 {
+			if Length(r.Str(input)) == 1 {
 				literal = chars[0]
 			}
 			check(t, "TAST CharLiteral", maybeStringHex(literal), c.Char)
@@ -124,6 +128,149 @@ func TestCodeUnitsAgainstJavaScript(t *testing.T) {
 					checkIndex("indexOfStartingAt", _IndexOfStartingAt(justI, nil, p, i.Index, input), i.First)
 					checkIndex("lastIndexOfStartingAt", _LastIndexOfStartingAt(justI, nil, p, i.Index, input), i.Last)
 				}
+			}
+		})
+	}
+}
+
+func decodedUnitLength(s string) int {
+	units := 0
+	for len(s) > 0 {
+		r, size := decodeUnitRune(s)
+		units++
+		if r > 0xffff {
+			units++
+		}
+		s = s[size:]
+	}
+	return units
+}
+
+func TestLengthMatchesDecoding(t *testing.T) {
+	compare := func(s string) {
+		t.Helper()
+		if got, want := Length(r.Str(s)), decodedUnitLength(s); got != want {
+			t.Fatalf("length of %x: got %d, want %d", s, got, want)
+		}
+	}
+	// All short byte pairs include overlong encodings, isolated continuation
+	// bytes and truncated sequences, which must retain their decoder behavior.
+	for first := 0; first < 256; first++ {
+		compare(string([]byte{byte(first)}))
+		for second := 0; second < 256; second++ {
+			compare(string([]byte{byte(first), byte(second)}))
+		}
+	}
+	for _, value := range []string{
+		"\xe0\x9f\xbf", "\xe0\xa0\x80", "\xed\x9f\xbf", "\xed\xa0\x80", "\xed\xbf\xbf",
+		"\xf0\x8f\xbf\xbf", "\xf0\x90\x80\x80", "\xf4\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80",
+	} {
+		compare(value)
+	}
+	random := rand.New(rand.NewSource(1))
+	for i := 0; i < 10000; i++ {
+		bytes := make([]byte, random.Intn(256))
+		_, _ = random.Read(bytes)
+		compare(string(bytes))
+	}
+}
+
+func TestLengthAndIndexOfScanBoundaries(t *testing.T) {
+	just := func(i int) any { return i }
+	for before := 0; before <= 65; before++ {
+		for after := 0; after <= 65; after++ {
+			for _, middle := range []string{"", "é", "😀", "é😀", "\xed\xa0\x80", "\xed\xbf\xbf", "\xf0\x80\x80"} {
+				prefix := strings.Repeat("a", before) + middle + strings.Repeat("b", after)
+				want := before + decodedUnitLength(middle) + after
+				check(t, "length across ASCII word boundary", Length(r.Str(prefix)), want)
+				check(t, "indexOf across ASCII word boundary", _IndexOf(just, nil, "needle", prefix+"needle"), want)
+			}
+		}
+	}
+}
+
+var unitBenchmarkResult int
+var indexBenchmarkResult any
+var joinedBenchmarkResult r.Value
+
+func TestJoinedCodeUnitsMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		separator string
+		parts     []string
+	}{
+		{"", nil}, {"😀", []string{""}}, {"é", []string{"a", "😀", "z"}},
+		{"", []string{"\xc3", "\xa9"}}, {"", []string{"\xf0\x9f", "\x98\x80"}},
+		{"\x9f", []string{"\xf0", "\x98\x80"}},
+		{"", []string{"\xed\xa0\x80", "\xed\xb0\x80"}},
+		{"", []string{"\xff", "a", "\xc0\xaf"}},
+	} {
+		want := strings.Join(tc.parts, tc.separator)
+		value := JoinWith(tc.separator, tc.parts)
+		check(t, "joined bytes", value.StrVal(), want)
+		check(t, "joined length", Length(value), decodedUnitLength(want))
+		units, ok := r.CachedStringCodeUnits(value)
+		if !ok || units != decodedUnitLength(want) {
+			t.Fatalf("missing or incorrect joined length: %x", want)
+		}
+		check(t, "metadata through generic FFI", Length(r.Box(any(value))), units)
+	}
+}
+
+func BenchmarkJoinedCodeUnits(b *testing.B) {
+	parts := make([]string, 1000)
+	for i := range parts {
+		parts[i] = "a😀é"
+	}
+	for _, variant := range []struct {
+		name   string
+		join   func(string, []string) r.Value
+		length func(r.Value) int
+	}{
+		{"without-metadata", func(sep string, values []string) r.Value {
+			return r.Str(strings.Join(values, sep))
+		}, func(value r.Value) int { return r.CountStringCodeUnits(value.StrVal()) }},
+		{"with-metadata", JoinWith, Length},
+	} {
+		for _, reads := range []int{0, 1, 10} {
+			b.Run(fmt.Sprintf("%s/construction-plus-%d-reads", variant.name, reads), func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					value := variant.join("", parts)
+					joinedBenchmarkResult = value
+					for j := 0; j < reads; j++ {
+						unitBenchmarkResult = variant.length(value)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkCodeUnitsLength(b *testing.B) {
+	for _, input := range []struct{ name, value string }{
+		{"ASCII", strings.Repeat("a", 10000)},
+		{"Unicode", strings.Repeat("a😀é", 1000)},
+		{"BMP", strings.Repeat("é世界", 1000)},
+		{"ASCIISuffix", "😀" + strings.Repeat("a", 10000)},
+		{"Mixed", strings.Repeat("a", 5000) + "é" + strings.Repeat("a", 5000)},
+	} {
+		b.Run(input.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				unitBenchmarkResult = Length(r.Str(input.value))
+			}
+		})
+	}
+}
+
+func BenchmarkCodeUnitsIndexOf(b *testing.B) {
+	input := strings.Repeat("a", 10000) + "needle"
+	just := func(i int) any { return i }
+	for _, pattern := range []string{"needle", "absent"} {
+		b.Run(pattern, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				indexBenchmarkResult = _IndexOf(just, nil, pattern, input)
 			}
 		})
 	}

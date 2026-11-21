@@ -30,7 +30,6 @@ module Data.String.CodePoints
 
 import Prelude
 
-import Data.Array as Array
 import Data.Enum (class BoundedEnum, class Enum, Cardinality(..), defaultPred, defaultSucc, fromEnum, toEnum, toEnumWithDefaults)
 import Data.Int (hexadecimal, toStringAs)
 import Data.Maybe (Maybe(..))
@@ -204,8 +203,7 @@ uncons s = case _codePointAt (\_ _ -> Nothing) Just Nothing (CodePoint <<< fromE
 -- | 11
 -- | ```
 -- |
-length :: String -> Int
-length = Array.length <<< toCodePointArray
+foreign import length :: String -> Int
 
 -- | Returns the number of code points in the leading sequence of code points
 -- | which all match the given predicate. Operates in constant space and in

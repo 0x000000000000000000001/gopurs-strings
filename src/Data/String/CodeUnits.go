@@ -1,4 +1,5 @@
 import (
+	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -21,7 +22,7 @@ func unitString(c uint16) string {
 }
 
 func stringUnits(s string) []uint16 {
-	units := make([]uint16, 0, Length(s))
+	units := make([]uint16, 0, gopurs_runtime.CountStringCodeUnits(s))
 	for i := 0; i < len(s); {
 		r, size := decodeUnitRune(s[i:])
 		if r > 0xffff {
@@ -54,7 +55,7 @@ func FromCharArray(a []string) string {
 }
 
 func ToCharArray(str string) []string {
-	arr := make([]string, 0, Length(str))
+	arr := make([]string, 0, gopurs_runtime.CountStringCodeUnits(str))
 	for i := 0; i < len(str); {
 		r, size := decodeUnitRune(str[i:])
 		if r > 0xffff {
@@ -124,47 +125,10 @@ func _ToChar(just func(string) interface{}, nothing interface{}, str string) int
 	return nothing
 }
 
-func Length(s string) int {
-	// UTF-16 units equal bytes on ASCII runs, which are almost all of a
-	// PureScript source file. The CST lexer compares lengths of the remaining
-	// input after every failed alternative, so decoding every rune here made
-	// lexing quadratic in module size. Count valid non-ASCII sequences from
-	// their lead byte; overlong, out-of-range and truncated sequences fall back
-	// to the decoder, so malformed input is counted exactly as before.
-	units := 0
-	i := 0
-	for i < len(s) {
-		j := i
-		for j < len(s) && s[j] < utf8.RuneSelf {
-			j++
-		}
-		units += j - i
-		i = j
-		if i >= len(s) {
-			break
-		}
-		b := s[i]
-		switch {
-		case b >= 0xc2 && b <= 0xdf && i+1 < len(s) && s[i+1]&0xc0 == 0x80:
-			units++
-			i += 2
-		case b >= 0xe0 && b <= 0xef && i+2 < len(s) && s[i+1]&0xc0 == 0x80 && s[i+2]&0xc0 == 0x80 && (b != 0xe0 || s[i+1] >= 0xa0):
-			units++
-			i += 3
-		case b >= 0xf0 && b <= 0xf4 && i+3 < len(s) && s[i+1]&0xc0 == 0x80 && s[i+2]&0xc0 == 0x80 && s[i+3]&0xc0 == 0x80 && (b != 0xf0 || s[i+1] >= 0x90) && (b != 0xf4 || s[i+1] <= 0x8f):
-			units += 2
-			i += 4
-		default:
-			r, size := decodeUnitRune(s[i:])
-			if r > 0xffff {
-				units += 2
-			} else {
-				units++
-			}
-			i += size
-		}
-	}
-	return units
+// The boxed string may carry immutable UTF-16 length metadata. Native strings
+// without metadata retain the same UTF-8/WTF-8 scan.
+func Length(value gopurs_runtime.Value) int {
+	return gopurs_runtime.StringCodeUnitsLength(value)
 }
 
 func CountPrefix(p func(string) bool, str string) int {
@@ -236,14 +200,14 @@ func _IndexOfStartingAt(just func(int) interface{}, nothing interface{}, x strin
 	if startIdx >= 0 {
 		begin, split := unitBoundary(str, startIdx)
 		if !split && isBMPText(x) {
-			if startIdx > 0 && begin == len(str) && startIdx != Length(str) {
+			if startIdx > 0 && begin == len(str) && startIdx != gopurs_runtime.CountStringCodeUnits(str) {
 				return nothing
 			}
 			off := strings.Index(str[begin:], x)
 			if off < 0 {
 				return nothing
 			}
-			return just(startIdx + Length(str[begin:begin+off]))
+			return just(startIdx + gopurs_runtime.CountStringCodeUnits(str[begin:begin+off]))
 		}
 	}
 	input, pattern := stringUnits(str), stringUnits(x)
@@ -315,7 +279,7 @@ func Drop(idx int, str string) string {
 		return str
 	}
 	// Dropping a prefix only needs the boundary of the cut: computing
-	// Length(str) here made every drop O(len(str)), which turned token-by-token
+	// gopurs_runtime.CountStringCodeUnits(str) here made every drop O(len(str)), which turned token-by-token
 	// lexing into quadratic work. unitBoundary already handles a cut inside a
 	// supplementary scalar, which must keep the low surrogate.
 	begin, split := unitBoundary(str, idx)
@@ -331,7 +295,7 @@ func Drop(idx int, str string) string {
 }
 
 func Slice(start int, end int, str string) string {
-	length := Length(str)
+	length := gopurs_runtime.CountStringCodeUnits(str)
 	if start < 0 {
 		start += length
 	}

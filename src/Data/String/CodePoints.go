@@ -1,19 +1,38 @@
 package CodePoints
 
-import "unicode/utf8"
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// A PureScript String has UTF-16 semantics. A surrogate pair may arrive either
+// as one UTF-8 scalar or as two WTF-8 units after concatenating strings.
+func decodeCodePoint(s string) (rune, int) {
+	r, width := utf8.DecodeRuneInString(s)
+	if r == utf8.RuneError && width == 1 && len(s) >= 3 && s[0] == 0xED && s[1] >= 0xA0 && s[1] <= 0xBF && s[2]&0xC0 == 0x80 {
+		r = rune(int64(s[0]&0x0F)<<12 | int64(s[1]&0x3F)<<6 | int64(s[2]&0x3F))
+		width = 3
+		if r <= 0xDBFF && len(s) >= 6 && s[3] == 0xED && s[4] >= 0xB0 && s[4] <= 0xBF && s[5]&0xC0 == 0x80 {
+			low := rune(int64(s[3]&0x0F)<<12 | int64(s[4]&0x3F)<<6 | int64(s[5]&0x3F))
+			return 0x10000 + (r-0xD800)*0x400 + low - 0xDC00, 6
+		}
+	}
+	return r, width
+}
+
+func Length(s string) int64 {
+	count := int64(0)
+	for i := 0; i < len(s); count++ {
+		_, width := decodeCodePoint(s[i:])
+		i += width
+	}
+	return count
+}
 
 func decodeWTF8(s string) []rune {
 	var res []rune
 	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			if i+2 < len(s) && s[i] == 0xED && s[i+1] >= 0xA0 && s[i+1] <= 0xBF && (s[i+2]&0xC0) == 0x80 {
-				cp := rune(int64(s[i]&0x0F)<<12 | int64(s[i+1]&0x3F)<<6 | int64(s[i+2]&0x3F))
-				res = append(res, cp)
-				i += 3
-				continue
-			}
-		}
+		r, size := decodeCodePoint(s[i:])
 		res = append(res, r)
 		i += size
 	}
@@ -82,21 +101,35 @@ func _Singleton(fallback interface{}, cp int64) string {
 }
 
 func _Take(fallback interface{}, n int64, str string) string {
-	runes := decodeWTF8(str)
-	if n < 0 {
-		n = 0
+	if n <= 0 {
+		return ""
 	}
-	if n >= int64(len(runes)) {
+	offset := 0
+	malformed := false
+	for count := int64(0); count < n && offset < len(str); count++ {
+		r, width := decodeCodePoint(str[offset:])
+		malformed = malformed || (r == utf8.RuneError && width == 1)
+		offset += width
+	}
+	if offset == len(str) {
 		return str
 	}
-	return encodeWTF8(runes[:n])
+	if malformed {
+		// Preserve the existing replacement-character policy for malformed
+		// bytes inside a proper prefix. Bytes beyond the prefix are irrelevant.
+		return encodeWTF8(decodeWTF8(str[:offset]))
+	}
+	// A proper prefix continues to own its storage, avoiding retention of a
+	// potentially much larger input string.
+	return strings.Clone(str[:offset])
 }
 
-func _ToCodePointArray(fallback interface{}, unsafeCodePointAt0 interface{}, str string) []interface{} {
-	runes := decodeWTF8(str)
-	res := make([]interface{}, len(runes))
-	for i, r := range runes {
+func _ToCodePointArray(fallback interface{}, unsafeCodePointAt0 interface{}, str string) []int64 {
+	res := make([]int64, Length(str))
+	for offset, i := 0, 0; offset < len(str); i++ {
+		r, width := decodeCodePoint(str[offset:])
 		res[i] = int64(r)
+		offset += width
 	}
 	return res
 }

@@ -442,6 +442,11 @@ func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func
 }
 
 func Replace(r *GoRegex, replacement string, s string) string {
+	if !strings.Contains(replacement, "$") {
+		return regexReplace(r, s, func(_ *regexp2.Match, _ []rune) string {
+			return replacement
+		})
+	}
 	return regexReplace(r, s, func(m *regexp2.Match, input []rune) string {
 		var b strings.Builder
 		groups := m.Groups()

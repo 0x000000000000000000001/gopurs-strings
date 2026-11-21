@@ -46,7 +46,7 @@ function add(pattern, flags, input, op, replacement='') {
 }
 for(const [p,f,inputs] of groups) for(const input of inputs) {
   for(const op of ['test','match','search','source','replaceBy','split']) add(p,f,input,op);
-  for(const replacement of ['<$&>','$$-$`-$\'','$1/$2/$12/$01/$0','$<first>:$<tail>:$<absent>']) add(p,f,input,'replace',replacement);
+  for(const replacement of ['', 'matched', '😀\ud800', 'trailing$', '<$&>','$$-$`-$\'','$1/$2/$12/$01/$0','$<first>:$<tail>:$<absent>']) add(p,f,input,'replace',replacement);
 }
 for(const [p,f] of [['',''],['a/b','mig'],['\n',''],['\\/','']]) add(p,f,'','source');
 const invalid = [['+',''],['(a|(b))+',''],['(?:a(b)?)+',''],['\\A','u'],['a','gg'],['a','q'],['(?>a)',''],['(?i:a)',''],['(?(1)a|b)',''],['(?<x>a)(?<x>b)',''],['\\k<missing>','u']];

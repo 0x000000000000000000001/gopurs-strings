@@ -35,6 +35,7 @@ const cases = inputs.map(input => {
 const workspace = mkdtempSync(join(tmpdir(), "gopurs-code-units-"));
 try {
   writeFileSync(join(workspace, "CodeUnits.go"), "package codeunits\n" + readFileSync(new URL("../src/Data/String/CodeUnits.go", import.meta.url), "utf8"));
+  writeFileSync(join(workspace, "Common.go"), "package codeunits\n" + readFileSync(new URL("../src/Data/String/Common.go", import.meta.url), "utf8"));
   writeFileSync(join(workspace, "Unsafe.go"), "package codeunits\nimport \"gopurs/output/gopurs_runtime\"\n" + readFileSync(new URL("../src/Data/String/Unsafe.go", import.meta.url), "utf8"));
   copyFileSync(fileURLToPath(new URL("./code-units-native_test.go", import.meta.url)), join(workspace, "code_units_test.go"));
   const runtime = join(workspace, "gopurs_runtime");
@@ -42,7 +43,7 @@ try {
   copyFileSync(fileURLToPath(new URL("../../gopurs/runtime/runtime.go", import.meta.url)), join(runtime, "runtime.go"));
   writeFileSync(join(workspace, "go.mod"), "module gopurs/output\n\ngo 1.22\n");
   writeFileSync(join(workspace, "fixtures.json"), JSON.stringify(cases));
-  execFileSync("go", ["test", "-count=1", "."], { cwd: workspace, stdio: "inherit" });
+  execFileSync("go", ["test", "-count=1", ...process.argv.slice(2), "."], { cwd: workspace, stdio: "inherit" });
   console.log(`JS/Go UTF-16 parity: ${cases.length} inputs, including b8x TAST characters, supplementary characters and isolated surrogates.`);
 } finally {
   rmSync(workspace, { recursive: true, force: true });

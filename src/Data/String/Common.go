@@ -1,4 +1,5 @@
 import (
+	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 )
 
@@ -36,6 +37,10 @@ func Trim(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func JoinWith(s string, xs []string) string {
-	return strings.Join(xs, s)
+func JoinWith(s string, xs []string) gopurs_runtime.Value {
+	result := strings.Join(xs, s)
+	// Count the resulting bytes, not the fragments: malformed fragments can
+	// form a valid UTF-8 sequence when joined. The immutable metadata travels
+	// with this value; ordinary native-string boxing still performs no scan.
+	return gopurs_runtime.StrWithCodeUnits(result, gopurs_runtime.CountStringCodeUnits(result))
 }

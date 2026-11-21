@@ -9,6 +9,19 @@ var hasStringIterator =
 var hasFromCodePoint = typeof String.prototype.fromCodePoint === "function";
 var hasCodePointAt = typeof String.prototype.codePointAt === "function";
 
+export const length = function (str) {
+  var count = 0;
+  for (var i = 0; i < str.length; ++i) {
+    var first = str.charCodeAt(i);
+    if (first >= 0xd800 && first <= 0xdbff && i + 1 < str.length) {
+      var second = str.charCodeAt(i + 1);
+      if (second >= 0xdc00 && second <= 0xdfff) ++i;
+    }
+    ++count;
+  }
+  return count;
+};
+
 export const _unsafeCodePointAt0 = function (fallback) {
   return hasCodePointAt
     ? function (str) { return str.codePointAt(0); }

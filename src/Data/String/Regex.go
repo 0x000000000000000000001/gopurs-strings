@@ -3,6 +3,7 @@ package Regex
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"time"
@@ -16,12 +17,13 @@ import (
 // ECMAScript mode is a compatibility subset, not a complete JS RegExp engine.
 // See docs/go-regex.md for the qualified cases and explicit limitations.
 type GoRegex struct {
-	Re     *regexp2.Regexp
-	Global bool
-	Flags  string
-	Source string
-	names  map[string]int
-	cst    *regexp.Regexp
+	Re        *regexp2.Regexp
+	Global    bool
+	Flags     string
+	Source    string
+	names     map[string]int
+	cst       *regexp.Regexp
+	cstPrefix string
 }
 
 // Matching runs on UTF-16 units without u, and Unicode scalars with u. Keep
@@ -296,7 +298,8 @@ func RegexImpl(left func(string) any, right func(any) any, source string, flags 
 			canonicalFlags += string(f)
 		}
 	}
-	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: regexCST(source, canonicalFlags)})
+	cst := regexCST(source, canonicalFlags)
+	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst)})
 }
 
 // Only these exact, Unicode-only lexer expressions use Go's linear engine.
@@ -327,6 +330,37 @@ func regexCST(source, flags string) *regexp.Regexp {
 		panic(fmt.Errorf("invalid qualified CST expression: %w", err))
 	}
 	return re
+}
+
+// Reject impossible anchored matches before Go's regexp engine prepares state
+// for the complete remaining input. Prog.Prefix normally stops at the leading
+// anchor; skip only mandatory captures, no-ops and the beginning-of-text check.
+func regexCSTPrefix(re *regexp.Regexp) string {
+	if re == nil {
+		return ""
+	}
+	parsed, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		panic(fmt.Errorf("invalid qualified CST expression: %w", err))
+	}
+	prog, err := syntax.Compile(parsed.Simplify())
+	if err != nil {
+		panic(fmt.Errorf("invalid qualified CST expression: %w", err))
+	}
+	if prog.StartCond()&syntax.EmptyBeginText == 0 {
+		return ""
+	}
+	for {
+		inst := &prog.Inst[prog.Start]
+		if inst.Op == syntax.InstNop || inst.Op == syntax.InstCapture ||
+			inst.Op == syntax.InstEmptyWidth && syntax.EmptyOp(inst.Arg) == syntax.EmptyBeginText {
+			prog.Start = int(inst.Out)
+			continue
+		}
+		break
+	}
+	prefix, _ := prog.Prefix()
+	return prefix
 }
 
 func regexFind(r *GoRegex, input []rune, start int, sticky bool) *regexp2.Match {
@@ -375,6 +409,9 @@ func regexGroups(m *regexp2.Match, just func(any) any, nothing any) []any {
 
 func _Match(just func(any) any, nothing any, r *GoRegex, s string) any {
 	if r.cst != nil {
+		if !strings.HasPrefix(s, r.cstPrefix) {
+			return nothing
+		}
 		locs := r.cst.FindStringSubmatchIndex(s)
 		if locs == nil {
 			return nothing

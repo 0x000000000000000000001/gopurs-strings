@@ -4,8 +4,30 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 )
+
+func TestCSTPrefixGuardPreservesMatches(t *testing.T) {
+	patterns := []string{
+		`^(?: +)`, `^\{-`, `^--`, `^((a)b)`, `^(?:a|ab)`, `^a*`,
+		`a`, `(?m)^a`, `(?i)^a`, `^\bword`, `^É`, `^😀`, "^\ufffd", `^\x{FFFD}`,
+	}
+	inputs := []string{
+		"", " ", "  tail", "{- body", "--comment", "ab", "ba", "A", "x\na",
+		"word", "Éclair", "😀 tail", "\ufffd", string([]byte{0xff}), string([]byte{0xed, 0xa0, 0x80}),
+	}
+	for _, pattern := range patterns {
+		re := regexp.MustCompile(pattern)
+		prefix := regexCSTPrefix(re)
+		for _, input := range inputs {
+			if re.FindStringSubmatchIndex(input) != nil && !strings.HasPrefix(input, prefix) {
+				t.Fatalf("prefix %q rejected match for %q on %q", prefix, pattern, input)
+			}
+		}
+	}
+}
 
 func TestCSTRegexMatchesJavaScript(t *testing.T) {
 	data, err := os.ReadFile("fixtures.json")

@@ -1,10 +1,8 @@
 # Native regular expressions
 
-The Go port uses `github.com/dlclark/regexp2` **v1.11.5**, with `ECMAScript`
-mode and `Unicode` mode when the PureScript `u` flag is set. That version's
-[go.mod](https://github.com/dlclark/regexp2/blob/v1.11.5/go.mod) requires Go 1.13;
-the port retains gopurs' Go 1.22 minimum. The v2 module requires a newer Go
-version and is not selected implicitly.
+This page describes the Go regex port's supported behavior and limits.
+It uses `regexp2` **v1.11.5** in `ECMAScript` mode, with `Unicode` mode for the
+PureScript `u` flag. The port requires Go 1.22; the newer regexp2 v2 is not selected.
 
 `go-dependencies.json` pins the module. Before generating an application, prepare
 its output module, including the requirements of its local ports:
@@ -69,6 +67,9 @@ This is a tested compatibility subset, not a complete ECMAScript implementation.
   a global operation can perform multiple matches. See the upstream
   [timeout contract](https://github.com/dlclark/regexp2/blob/v1.11.5/README.md#catastrophic-backtracking-and-timeouts).
 
+<details>
+<summary>Maintainer reference: lexer optimizations, measurements and test commands</summary>
+
 ## Lexer paths and measurements
 
 Using regexp2 for every lexer attempt converted the entire remaining source to
@@ -131,3 +132,5 @@ engine. Supply the lexer path installed in your workspace if it differs.
 backreferences, captures, Unicode indices, flags, replacement and split. The
 complete strings suite passed through the typed frontend and gopurs release
 and dev generation in an isolated source family, including Go `-N -l` for dev.
+
+</details>

@@ -69,9 +69,10 @@ const workspace = mkdtempSync(join(tmpdir(), "gopurs-regex-cst-"));
 try {
   copyFileSync(fileURLToPath(new URL("../src/Data/String/Regex.go", import.meta.url)), join(workspace, "regex.go"));
   copyFileSync(fileURLToPath(new URL("./regex-cst_test.go", import.meta.url)), join(workspace, "regex_test.go"));
+  copyFileSync(fileURLToPath(new URL("./regex-whole-match_test.go", import.meta.url)), join(workspace, "whole_match_test.go"));
   writeFileSync(join(workspace, "fixtures.json"), JSON.stringify(cases));
   for (const name of ["mod", "sum"]) copyFileSync(fileURLToPath(new URL(`./regex-go.${name}`, import.meta.url)), join(workspace, `go.${name}`));
-  execFileSync("go", ["test", "-mod=readonly", "regex.go", "regex_test.go", "-count=1"], { cwd: workspace, stdio: "inherit" });
+  execFileSync("go", ["test", "-mod=readonly", "regex.go", "regex_test.go", "whole_match_test.go", "-count=1"], { cwd: workspace, stdio: "inherit" });
   console.log(`JS/Go regex parity: ${cases.length} cases; symbol reduction checked for every Unicode scalar.`);
 } finally {
   rmSync(workspace, { recursive: true, force: true });

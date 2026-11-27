@@ -10,6 +10,7 @@ module Data.String.Regex
   , parseFlags
   , test
   , match
+  , matchWholeImpl
   , replace
   , replace'
   , search
@@ -94,6 +95,11 @@ foreign import _match
 -- | See [reference](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/match).
 match :: Regex -> String -> Maybe (NonEmptyArray (Maybe String))
 match = _match Just Nothing
+
+-- | Internal backend contract for `match` consumers which observe only the
+-- | first group. A successful whole match always participates, even if empty.
+-- | Global matching retains complete evaluation, including later failures.
+foreign import matchWholeImpl :: Regex -> String -> { matched :: Boolean, text :: String }
 
 -- | Replaces occurrences of the `Regex` with the first string. The replacement
 -- | string can include special replacement patterns escaped with `"$"`.

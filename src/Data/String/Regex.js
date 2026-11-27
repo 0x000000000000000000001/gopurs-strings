@@ -66,6 +66,15 @@ export const replace = function (r) {
   };
 };
 
+export const matchWholeImpl = function (r) {
+  return function (s) {
+    var matches = s.match(r);
+    return matches == null || matches.length === 0
+      ? { matched: false, text: "" }
+      : { matched: true, text: matches[0] };
+  };
+};
+
 export const _replaceBy = function (just) {
   return function (nothing) {
     return function (r) {

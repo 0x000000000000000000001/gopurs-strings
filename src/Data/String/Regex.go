@@ -441,6 +441,44 @@ func _Match(just func(any) any, nothing any, r *GoRegex, s string) any {
 	return just(out)
 }
 
+// WholeMatchResult is the structural record returned to demand-specialized
+// match consumers. It does not expose the regex engine or its capture layout.
+type WholeMatchResult struct {
+	Matched bool
+	Text    string
+}
+
+func MatchWholeImpl(r *GoRegex, s string) WholeMatchResult {
+	if r.cst != nil {
+		if !strings.HasPrefix(s, r.cstPrefix) {
+			return WholeMatchResult{}
+		}
+		locs := r.cst.FindStringIndex(s)
+		if locs == nil {
+			return WholeMatchResult{}
+		}
+		return WholeMatchResult{Matched: true, Text: s[locs[0]:locs[1]]}
+	}
+	if !r.Global {
+		input := regexRunes(s, strings.Contains(r.Flags, "u"))
+		m := regexFind(r, input, 0, strings.Contains(r.Flags, "y"))
+		if m == nil {
+			return WholeMatchResult{}
+		}
+		return WholeMatchResult{Matched: true, Text: regexString(m.Runes())}
+	}
+	// Do not stop at the first global match: a later match may time out.
+	result := _Match(func(v any) any { return v }, nil, r, s)
+	if result == nil {
+		return WholeMatchResult{}
+	}
+	values := result.([]any)
+	if len(values) == 0 || values[0] == nil {
+		return WholeMatchResult{}
+	}
+	return WholeMatchResult{Matched: true, Text: values[0].(string)}
+}
+
 func _Search(just func(any) any, nothing any, r *GoRegex, s string) any {
 	input := regexRunes(s, strings.Contains(r.Flags, "u"))
 	m := regexFind(r, input, 0, strings.Contains(r.Flags, "y"))

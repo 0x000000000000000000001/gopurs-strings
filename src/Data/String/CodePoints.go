@@ -54,29 +54,36 @@ func encodeWTF8(runes []rune) string {
 }
 
 func _UnsafeCodePointAt0(fallback interface{}, str string) int64 {
-	runes := decodeWTF8(str)
-	if len(runes) > 0 {
-		return int64(runes[0])
+	if len(str) == 0 {
+		return 0
 	}
-	return 0
+	r, _ := decodeCodePoint(str)
+	return int64(r)
 }
 
 func _CodePointAt(fallback interface{}, just func(interface{}) interface{}, nothing interface{}, unsafeCodePointAt0 interface{}, index int64, str string) interface{} {
-	runes := decodeWTF8(str)
-	if index < 0 || index >= int64(len(runes)) {
+	if index < 0 {
 		return nothing
 	}
-	return just(int64(runes[index]))
+	for offset, i := 0, int64(0); offset < len(str); i++ {
+		r, width := decodeCodePoint(str[offset:])
+		if i == index {
+			return just(int64(r))
+		}
+		offset += width
+	}
+	return nothing
 }
 
 func _CountPrefix(fallback interface{}, unsafeCodePointAt0 interface{}, pred func(int64) bool, str string) int64 {
-	runes := decodeWTF8(str)
 	count := int64(0)
-	for _, r := range runes {
+	for offset := 0; offset < len(str); {
+		r, width := decodeCodePoint(str[offset:])
 		if !pred(int64(r)) {
 			break
 		}
 		count++
+		offset += width
 	}
 	return count
 }

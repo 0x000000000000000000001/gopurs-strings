@@ -116,6 +116,35 @@ func TestMalformedBytePolicy(t *testing.T) {
 	}
 	for _, s := range inputs {
 		cps := oldDecode(s)
+		if got := _UnsafeCodePointAt0(nil, s); got != int64(cps[0]) {
+			t.Fatalf("malformed %x first: %d != %d", s, got, cps[0])
+		}
+		for index := int64(-1); index <= int64(len(cps)); index++ {
+			var want interface{}
+			if index >= 0 && index < int64(len(cps)) {
+				want = int64(cps[index])
+			}
+			got := _CodePointAt(nil, func(v interface{}) interface{} { return v }, nil, nil, index, s)
+			if got != want {
+				t.Fatalf("malformed %x index %d: %v != %v", s, index, got, want)
+			}
+		}
+		var calls []rune
+		count := _CountPrefix(nil, nil, func(cp int64) bool {
+			calls = append(calls, rune(cp))
+			return cp != 'a'
+		}, s)
+		wantCount := 0
+		for wantCount < len(cps) && cps[wantCount] != 'a' {
+			wantCount++
+		}
+		wantCalls := wantCount
+		if wantCalls < len(cps) {
+			wantCalls++
+		}
+		if count != int64(wantCount) || !reflect.DeepEqual(calls, cps[:wantCalls]) {
+			t.Fatalf("malformed %x prefix count/callback order: %d, %v", s, count, calls)
+		}
 		if got := Length(s); got != int64(len(cps)) {
 			t.Fatalf("malformed %x length: %d != %d", s, got, len(cps))
 		}
@@ -146,6 +175,17 @@ var arraySink []int64
 
 func TestConstantSpaceLengthAndOwnedPrefix(t *testing.T) {
 	input := strings.Repeat("a😀é", 1000)
+	if got := _UnsafeCodePointAt0(nil, ""); got != 0 {
+		t.Fatalf("empty first code point: %d", got)
+	}
+	if got := testing.AllocsPerRun(100, func() { lengthSink = _UnsafeCodePointAt0(nil, input) }); got != 0 {
+		t.Fatalf("UnsafeCodePointAt0 allocated %v times", got)
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		lengthSink = _CountPrefix(nil, nil, func(cp int64) bool { return cp != 'é' }, input)
+	}); got != 0 {
+		t.Fatalf("CountPrefix allocated %v times", got)
+	}
 	if got := testing.AllocsPerRun(100, func() { lengthSink = Length(input) }); got != 0 {
 		t.Fatalf("Length allocated %v times", got)
 	}

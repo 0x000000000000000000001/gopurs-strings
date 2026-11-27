@@ -127,8 +127,8 @@ func _ToChar(just func(string) interface{}, nothing interface{}, str string) int
 
 // The boxed string may carry immutable UTF-16 length metadata. Native strings
 // without metadata retain the same UTF-8/WTF-8 scan.
-func Length(value gopurs_runtime.Value) int {
-	return gopurs_runtime.StringCodeUnitsLength(value)
+func Length(value gopurs_runtime.Value) int64 {
+	return int64(gopurs_runtime.StringCodeUnitsLength(value))
 }
 
 func CountPrefix(p func(string) bool, str string) int {

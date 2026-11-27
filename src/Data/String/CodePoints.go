@@ -1,6 +1,7 @@
 package CodePoints
 
 import (
+	"encoding/binary"
 	"strings"
 	"unicode/utf8"
 )
@@ -8,23 +9,95 @@ import (
 // A PureScript String has UTF-16 semantics. A surrogate pair may arrive either
 // as one UTF-8 scalar or as two WTF-8 units after concatenating strings.
 func decodeCodePoint(s string) (rune, int) {
-	r, width := utf8.DecodeRuneInString(s)
-	if r == utf8.RuneError && width == 1 && len(s) >= 3 && s[0] == 0xED && s[1] >= 0xA0 && s[1] <= 0xBF && s[2]&0xC0 == 0x80 {
-		r = rune(int64(s[0]&0x0F)<<12 | int64(s[1]&0x3F)<<6 | int64(s[2]&0x3F))
-		width = 3
-		if r <= 0xDBFF && len(s) >= 6 && s[3] == 0xED && s[4] >= 0xB0 && s[4] <= 0xBF && s[5]&0xC0 == 0x80 {
-			low := rune(int64(s[3]&0x0F)<<12 | int64(s[4]&0x3F)<<6 | int64(s[5]&0x3F))
-			return 0x10000 + (r-0xD800)*0x400 + low - 0xDC00, 6
+	if len(s) == 0 {
+		return utf8.RuneError, 0
+	}
+	b0 := s[0]
+	if b0 < utf8.RuneSelf {
+		return rune(b0), 1
+	}
+	if b0 < 0xC2 {
+		return utf8.RuneError, 1
+	}
+	if b0 < 0xE0 {
+		if len(s) >= 2 && s[1]&0xC0 == 0x80 {
+			return rune(b0&0x1F)<<6 | rune(s[1]&0x3F), 2
+		}
+		return utf8.RuneError, 1
+	}
+	if b0 < 0xF0 {
+		if len(s) >= 3 && s[1]&0xC0 == 0x80 && s[2]&0xC0 == 0x80 && (b0 != 0xE0 || s[1] >= 0xA0) {
+			r := rune(b0&0x0F)<<12 | rune(s[1]&0x3F)<<6 | rune(s[2]&0x3F)
+			if b0 == 0xED && s[1] >= 0xA0 && s[1] <= 0xAF &&
+				len(s) >= 6 && s[3] == 0xED && s[4] >= 0xB0 && s[4] <= 0xBF && s[5]&0xC0 == 0x80 {
+				low := rune(s[3]&0x0F)<<12 | rune(s[4]&0x3F)<<6 | rune(s[5]&0x3F)
+				return 0x10000 + (r-0xD800)*0x400 + low - 0xDC00, 6
+			}
+			return r, 3
+		}
+		return utf8.RuneError, 1
+	}
+	if b0 <= 0xF4 {
+		if len(s) >= 4 && s[1]&0xC0 == 0x80 && s[2]&0xC0 == 0x80 && s[3]&0xC0 == 0x80 &&
+			(b0 != 0xF0 || s[1] >= 0x90) && (b0 != 0xF4 || s[1] <= 0x8F) {
+			return rune(b0&0x07)<<18 | rune(s[1]&0x3F)<<12 | rune(s[2]&0x3F)<<6 | rune(s[3]&0x3F), 4
 		}
 	}
-	return r, width
+	return utf8.RuneError, 1
 }
 
 func Length(s string) int64 {
 	count := int64(0)
-	for i := 0; i < len(s); count++ {
-		_, width := decodeCodePoint(s[i:])
-		i += width
+	n := len(s)
+	i := 0
+	for i+4 <= n {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			count++
+			i++
+			if i < n && s[i] < utf8.RuneSelf {
+				for i+8 <= n && binary.LittleEndian.Uint64([]byte(s[i:i+8]))&0x8080808080808080 == 0 {
+					i += 8
+					count += 8
+				}
+			}
+			continue
+		}
+		count++
+		if b < 0xE0 {
+			if b >= 0xC2 && s[i+1]&0xC0 == 0x80 {
+				i += 2
+				continue
+			}
+		} else if b < 0xF0 {
+			if s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && (b != 0xE0 || s[i+1] >= 0xA0) {
+				if b == 0xED && s[i+1] >= 0xA0 && s[i+1] <= 0xAF &&
+					i+5 < n && s[i+3] == 0xED && s[i+4] >= 0xB0 && s[i+4] <= 0xBF && s[i+5]&0xC0 == 0x80 {
+					i += 6
+					continue
+				}
+				i += 3
+				continue
+			}
+		} else if b <= 0xF4 {
+			if s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && s[i+3]&0xC0 == 0x80 &&
+				(b != 0xF0 || s[i+1] >= 0x90) && (b != 0xF4 || s[i+1] <= 0x8F) {
+				i += 4
+				continue
+			}
+		}
+		i++
+	}
+	for i < n {
+		b := s[i]
+		count++
+		if b >= 0xC2 && b < 0xE0 && i+1 < n && s[i+1]&0xC0 == 0x80 {
+			i += 2
+		} else if b >= 0xE0 && b < 0xF0 && i+2 < n && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && (b != 0xE0 || s[i+1] >= 0xA0) {
+			i += 3
+		} else {
+			i++
+		}
 	}
 	return count
 }

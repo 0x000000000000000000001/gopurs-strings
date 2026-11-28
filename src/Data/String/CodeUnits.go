@@ -128,7 +128,10 @@ func _ToChar(just func(string) interface{}, nothing interface{}, str string) int
 // The boxed string may carry immutable UTF-16 length metadata. Native strings
 // without metadata retain the same UTF-8/WTF-8 scan.
 func Length(value gopurs_runtime.Value) int64 {
-	return int64(gopurs_runtime.StringCodeUnitsLength(value))
+	if value.Type == gopurs_runtime.TypeString && value.IntVal < 0 {
+		return ^value.IntVal & 0x7fffffff
+	}
+	return gopurs_runtime.StringCodeUnitsLengthSlow(value)
 }
 
 func CountPrefix(p func(string) bool, str string) int {
@@ -203,31 +206,41 @@ func isBMPText(s string) bool {
 	return true
 }
 
-// Adaptive byte substring search. Uses Go's SIMD IndexByte on x[0] first;
-// when x[0] suffers repeated false positives (high-frequency prefix byte),
-// pivots to a distinct byte of x (starting from x[len(x)-1]) and falls back
-// to strings.Index if that anchor also saturates, preserving O(n) worst-case.
-func indexBytesAdaptive(s, x string) int {
+// Adaptive byte substring search with fused single-pass prefix ASCII check.
+// Uses SIMD IndexByteASCII on x[0] first so ASCII prefixes avoid a second
+// pass for UTF-16 code-unit counting; when x[0] suffers repeated false
+// positives, pivots to a distinct anchor byte and falls back to strings.Index
+// if that anchor also saturates, preserving O(n) worst-case.
+func indexBytesAdaptive(s, x string) (int, bool) {
 	m := len(x)
-	if m <= 1 || len(s) < m {
-		return strings.Index(s, x)
+	if m == 0 {
+		return 0, true
+	}
+	if len(s) < m {
+		return -1, false
+	}
+	if m == 1 {
+		return gopurs_runtime.IndexByteASCII(s, x[0])
 	}
 	if len(s) <= 64 {
-		return strings.Index(s, x)
+		return strings.Index(s, x), false
 	}
 	first := x[0]
 	limit := len(s) - m
 	pos := 0
 	misses := 0
+	allASCII := true
 	for pos <= limit {
-		rel := strings.IndexByte(s[pos:limit+1], first)
+		rel, chunkASCII := gopurs_runtime.IndexByteASCII(s[pos:limit+1], first)
 		if rel < 0 {
-			return -1
+			return -1, false
 		}
+		allASCII = allASCII && chunkASCII
 		cand := pos + rel
 		if s[cand:cand+m] == x {
-			return cand
+			return cand, allASCII
 		}
+		allASCII = allASCII && first < 0x80
 		pos = cand + 1
 		misses++
 		if misses >= 4 {
@@ -242,35 +255,35 @@ func indexBytesAdaptive(s, x string) int {
 			if anchor < 0 {
 				rest := strings.Index(s[pos:], x)
 				if rest < 0 {
-					return -1
+					return -1, false
 				}
-				return pos + rest
+				return pos + rest, false
 			}
 			anchorByte := x[anchor]
 			anchorMisses := 0
 			for pos <= limit {
-				r := strings.IndexByte(s[pos+anchor:limit+anchor+1], anchorByte)
+				r, _ := gopurs_runtime.IndexByteASCII(s[pos+anchor:limit+anchor+1], anchorByte)
 				if r < 0 {
-					return -1
+					return -1, false
 				}
 				cand := pos + r
 				if s[cand:cand+m] == x {
-					return cand
+					return cand, false
 				}
 				pos = cand + 1
 				anchorMisses++
 				if anchorMisses >= 8 {
 					rest := strings.Index(s[pos:], x)
 					if rest < 0 {
-						return -1
+						return -1, false
 					}
-					return pos + rest
+					return pos + rest, false
 				}
 			}
-			return -1
+			return -1, false
 		}
 	}
-	return -1
+	return -1, false
 }
 
 func _IndexOfStartingAt(just func(int) interface{}, nothing interface{}, x string, startIdx int, str string) interface{} {
@@ -280,9 +293,12 @@ func _IndexOfStartingAt(just func(int) interface{}, nothing interface{}, x strin
 			if startIdx > 0 && begin == len(str) && startIdx != gopurs_runtime.CountStringCodeUnits(str) {
 				return nothing
 			}
-			off := indexBytesAdaptive(str[begin:], x)
+			off, prefixASCII := indexBytesAdaptive(str[begin:], x)
 			if off < 0 {
 				return nothing
+			}
+			if prefixASCII {
+				return just(startIdx + off)
 			}
 			return just(startIdx + gopurs_runtime.CountStringCodeUnits(str[begin:begin+off]))
 		}

@@ -186,14 +186,91 @@ func _IndexOf(just func(int) interface{}, nothing interface{}, x string, s strin
 // it. Supplementary scalars and isolated surrogates must use the code-unit path
 // because the same UTF-16 units can have two encodings.
 func isBMPText(s string) bool {
-	for i := 0; i < len(s); {
-		r, size := decodeUnitRune(s[i:])
-		if r > 0xffff || (r >= 0xd800 && r <= 0xdfff) {
-			return false
+	n := len(s)
+	for i := 0; i < n; i++ {
+		b := s[i]
+		if b >= 0xED {
+			if b == 0xED && i+2 < n && s[i+1] >= 0xA0 && s[i+1] <= 0xBF && s[i+2]&0xC0 == 0x80 {
+				return false
+			}
+			if b >= 0xF0 && b <= 0xF4 && i+3 < n &&
+				((s[i+1]^0x80)|(s[i+2]^0x80)|(s[i+3]^0x80)) < 0x40 &&
+				(b != 0xF0 || s[i+1] >= 0x90) && (b != 0xF4 || s[i+1] <= 0x8F) {
+				return false
+			}
 		}
-		i += size
 	}
 	return true
+}
+
+// Adaptive byte substring search. Uses Go's SIMD IndexByte on x[0] first;
+// when x[0] suffers repeated false positives (high-frequency prefix byte),
+// pivots to a distinct byte of x (starting from x[len(x)-1]) and falls back
+// to strings.Index if that anchor also saturates, preserving O(n) worst-case.
+func indexBytesAdaptive(s, x string) int {
+	m := len(x)
+	if m <= 1 || len(s) < m {
+		return strings.Index(s, x)
+	}
+	if len(s) <= 64 {
+		return strings.Index(s, x)
+	}
+	first := x[0]
+	limit := len(s) - m
+	pos := 0
+	misses := 0
+	for pos <= limit {
+		rel := strings.IndexByte(s[pos:limit+1], first)
+		if rel < 0 {
+			return -1
+		}
+		cand := pos + rel
+		if s[cand:cand+m] == x {
+			return cand
+		}
+		pos = cand + 1
+		misses++
+		if misses >= 4 {
+			// Pick a distinct anchor byte from the end of x (Horspool-style).
+			anchor := -1
+			for k := m - 1; k >= 1; k-- {
+				if x[k] != first {
+					anchor = k
+					break
+				}
+			}
+			if anchor < 0 {
+				rest := strings.Index(s[pos:], x)
+				if rest < 0 {
+					return -1
+				}
+				return pos + rest
+			}
+			anchorByte := x[anchor]
+			anchorMisses := 0
+			for pos <= limit {
+				r := strings.IndexByte(s[pos+anchor:limit+anchor+1], anchorByte)
+				if r < 0 {
+					return -1
+				}
+				cand := pos + r
+				if s[cand:cand+m] == x {
+					return cand
+				}
+				pos = cand + 1
+				anchorMisses++
+				if anchorMisses >= 8 {
+					rest := strings.Index(s[pos:], x)
+					if rest < 0 {
+						return -1
+					}
+					return pos + rest
+				}
+			}
+			return -1
+		}
+	}
+	return -1
 }
 
 func _IndexOfStartingAt(just func(int) interface{}, nothing interface{}, x string, startIdx int, str string) interface{} {
@@ -203,7 +280,7 @@ func _IndexOfStartingAt(just func(int) interface{}, nothing interface{}, x strin
 			if startIdx > 0 && begin == len(str) && startIdx != gopurs_runtime.CountStringCodeUnits(str) {
 				return nothing
 			}
-			off := strings.Index(str[begin:], x)
+			off := indexBytesAdaptive(str[begin:], x)
 			if off < 0 {
 				return nothing
 			}

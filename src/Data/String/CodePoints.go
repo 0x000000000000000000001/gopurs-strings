@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // A PureScript String has UTF-16 semantics. A surrogate pair may arrive either
@@ -50,28 +51,96 @@ func Length(s string) int64 {
 	count := int64(0)
 	n := len(s)
 	i := 0
-	for i+4 <= n {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			count++
-			i++
-			if i < n && s[i] < utf8.RuneSelf {
-				for i+8 <= n && binary.LittleEndian.Uint64([]byte(s[i:i+8]))&0x8080808080808080 == 0 {
-					i += 8
-					count += 8
-				}
+	// Batched 8-byte SWAR UTF-8 validator & code-point counter. Validates exact
+	// RFC 3629 continuation structure and rejects overlongs and rare/WTF-8 lead
+	// bytes (0xC0..0xC1, 0xE0, 0xED, 0xF0<0x90, 0xF4..0xFF), accumulating
+	// continuation counts across up to 1024-byte blocks with one integer
+	// multiply popcount and one validation check per block.
+	if n >= 8 {
+		const (
+			hi   = uint64(0x8080808080808080)
+			ones = uint64(0x0101010101010101)
+			m7f  = uint64(0x7F7F7F7F7F7F7F7F)
+			c0C  = uint64(0x0C0C0C0C0C0C0C0C)
+			c1E  = uint64(0x1E1E1E1E1E1E1E1E)
+			c7E  = uint64(0x7E7E7E7E7E7E7E7E)
+		)
+		buf := unsafe.Slice(unsafe.StringData(s), n)
+		var carry, need90 uint64
+		for i <= n-8 {
+			// Max 30 words (240 bytes) so the horizontal byte sum of contSum
+			// across all 8 lanes is at most 240 <= 255 and never overflows byte 7.
+			end := i + 240
+			if end > n {
+				end = n
 			}
+			chunk := buf[i:end]
+			savedCarry, savedNeed90 := carry, need90
+			var contSum, badAcc uint64
+			j := 0
+			for ; j <= len(chunk)-8; j += 8 {
+				w := binary.LittleEndian.Uint64(chunk[j:])
+				if carry == 0 && w&hi == 0 {
+					continue
+				}
+				w1 := w << 1
+				cont := w &^ w1 & hi
+				l2 := w & w1
+				l3 := l2 & (w << 2)
+				l4 := l3 & (w << 3)
+				lead234 := l2 & hi
+				lead34 := l3 & hi
+				lead4 := l4 & hi
+				expect := carry | (lead234 << 8) | (lead34 << 16) | (lead4 << 24)
+				isF0 := lead4 &^ ((w << 6) | (w << 7))
+				bad := (cont ^ expect) |
+					(((w & m7f) + c0C) & lead4) |
+					((lead234 &^ lead34) &^ ((w & c1E) + c7E)) |
+					((need90 | (isF0 << 8)) &^ ((w << 2) | (w << 3)))
+				if lead34 != lead4 {
+					xED := w ^ 0xEDEDEDEDEDEDEDED
+					bad |= (((xED - ones) &^ xED) & hi) |
+						((lead34 &^ lead4) &^ ((w & 0x0F0F0F0F0F0F0F0F) + m7f))
+				}
+				badAcc |= bad
+				contSum += cont >> 7
+				carry = (lead234 >> 56) | (lead34 >> 48) | (lead4 >> 40)
+				need90 = isF0 >> 56
+			}
+			if badAcc != 0 {
+				carry, need90 = savedCarry, savedNeed90
+				break
+			}
+			count += int64(j) - int64((contSum*ones)>>56)
+			i += j
+		}
+		if carry != 0 {
+			count--
+			if s[i-1]&0xC0 != 0x80 {
+				i -= 1
+			} else if s[i-2]&0xC0 != 0x80 {
+				i -= 2
+			} else {
+				i -= 3
+			}
+		}
+	}
+	for i <= n-4 {
+		c := s[i : i+4]
+		b := c[0]
+		count++
+		if b < utf8.RuneSelf {
+			i++
 			continue
 		}
-		count++
 		if b < 0xE0 {
-			if b >= 0xC2 && s[i+1]&0xC0 == 0x80 {
+			if b >= 0xC2 && c[1]&0xC0 == 0x80 {
 				i += 2
 				continue
 			}
 		} else if b < 0xF0 {
-			if s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && (b != 0xE0 || s[i+1] >= 0xA0) {
-				if b == 0xED && s[i+1] >= 0xA0 && s[i+1] <= 0xAF &&
+			if ((c[1]^0x80)|(c[2]^0x80)) < 0x40 && (b != 0xE0 || c[1] >= 0xA0) {
+				if b == 0xED && c[1] >= 0xA0 && c[1] <= 0xAF &&
 					i+5 < n && s[i+3] == 0xED && s[i+4] >= 0xB0 && s[i+4] <= 0xBF && s[i+5]&0xC0 == 0x80 {
 					i += 6
 					continue
@@ -80,8 +149,8 @@ func Length(s string) int64 {
 				continue
 			}
 		} else if b <= 0xF4 {
-			if s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 && s[i+3]&0xC0 == 0x80 &&
-				(b != 0xF0 || s[i+1] >= 0x90) && (b != 0xF4 || s[i+1] <= 0x8F) {
+			if ((c[1]^0x80)|(c[2]^0x80)|(c[3]^0x80)) < 0x40 &&
+				(b != 0xF0 || c[1] >= 0x90) && (b != 0xF4 || c[1] <= 0x8F) {
 				i += 4
 				continue
 			}

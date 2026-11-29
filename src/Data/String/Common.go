@@ -1,6 +1,7 @@
 import (
 	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
+	"unsafe"
 )
 
 func _LocaleCompare(lt interface{}, eq interface{}, gt interface{}, s1 string, s2 string) interface{} {
@@ -26,11 +27,57 @@ func Split(sep string, s string) []string {
 }
 
 func ToLower(s string) string {
-	return strings.ToLower(s)
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			buf := make([]byte, n)
+			copy(buf[:i], s[:i])
+			buf[i] = c + ('a' - 'A')
+			for j := i + 1; j < n; j++ {
+				b := s[j]
+				if b >= 0x80 {
+					return strings.ToLower(s)
+				}
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				buf[j] = b
+			}
+			return unsafe.String(unsafe.SliceData(buf), n)
+		}
+	}
+	return s
 }
 
 func ToUpper(s string) string {
-	return strings.ToUpper(s)
+	n := len(s)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToUpper(s)
+		}
+		if c >= 'a' && c <= 'z' {
+			buf := make([]byte, n)
+			copy(buf[:i], s[:i])
+			buf[i] = c - ('a' - 'A')
+			for j := i + 1; j < n; j++ {
+				b := s[j]
+				if b >= 0x80 {
+					return strings.ToUpper(s)
+				}
+				if b >= 'a' && b <= 'z' {
+					b -= 'a' - 'A'
+				}
+				buf[j] = b
+			}
+			return unsafe.String(unsafe.SliceData(buf), n)
+		}
+	}
+	return s
 }
 
 func Trim(s string) string {

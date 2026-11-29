@@ -79,7 +79,11 @@ func unitBoundary(s string, index int) (offset int, split bool) {
 	if index <= 0 {
 		return 0, false
 	}
-	ascii := gopurs_runtime.FirstNonASCII(s)
+	limit := index
+	if limit > len(s) {
+		limit = len(s)
+	}
+	ascii := gopurs_runtime.FirstNonASCII(s[:limit])
 	if ascii >= index {
 		return index, false
 	}
@@ -141,6 +145,14 @@ func Length(value gopurs_runtime.Value) int64 {
 func CountPrefix(p func(string) bool, str string) int {
 	count := 0
 	for i := 0; i < len(str); {
+		if str[i] < 0x80 {
+			if !p(str[i : i+1]) {
+				return count
+			}
+			count++
+			i++
+			continue
+		}
 		r, size := decodeUnitRune(str[i:])
 		if r > 0xffff {
 			hi, lo := utf16.EncodeRune(r)

@@ -16,6 +16,35 @@ import (
 // regexp2 v1.11.5 supports Go 1.13 and preserves gopurs' Go 1.22 minimum.
 // ECMAScript mode is a compatibility subset, not a complete JS RegExp engine.
 // See docs/go-regex.md for the qualified cases and explicit limitations.
+type asciiDFA struct {
+	trans  [][128]uint8
+	accept []bool
+}
+
+func (d *asciiDFA) matchPrefix(s string) int {
+	state := uint8(1)
+	last := -1
+	accept := d.accept
+	if accept[1] {
+		last = 0
+	}
+	trans := d.trans
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 128 {
+			break
+		}
+		state = trans[state][c]
+		if state == 0 {
+			break
+		}
+		if accept[state] {
+			last = i + 1
+		}
+	}
+	return last
+}
+
 type GoRegex struct {
 	Re        *regexp2.Regexp
 	Global    bool
@@ -24,6 +53,7 @@ type GoRegex struct {
 	names     map[string]int
 	cst       *regexp.Regexp
 	cstPrefix string
+	dfa       *asciiDFA
 }
 
 // Matching runs on UTF-16 units without u, and Unicode scalars with u. Keep
@@ -299,14 +329,352 @@ func RegexImpl(left func(string) any, right func(any) any, source string, flags 
 		}
 	}
 	cst := regexCST(source, canonicalFlags)
-	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst)})
+	dfa := compileAnchoredASCIIDFA(source, canonicalFlags)
+	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), dfa: dfa})
 }
 
 // Only these exact, Unicode-only lexer expressions use Go's linear engine.
 // Their syntax and captures have a direct translation; the two reductions are
 // checked separately. General RE2 compile success is not a compatibility proof.
 // This avoids converting the entire remaining source to runes at every token.
+func isSafePureASCIIRE2(re *syntax.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	switch re.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginText, syntax.OpEndText:
+		return true
+	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase != 0 {
+			return false
+		}
+		for _, r := range re.Rune {
+			if r < 0 || r >= 0x80 {
+				return false
+			}
+		}
+		return true
+	case syntax.OpCharClass:
+		if re.Flags&syntax.FoldCase != 0 || len(re.Rune) == 0 {
+			return false
+		}
+		for _, r := range re.Rune {
+			if r < 0 || r >= 0x80 {
+				return false
+			}
+		}
+		return true
+	case syntax.OpCapture, syntax.OpConcat, syntax.OpAlternate, syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+		for _, sub := range re.Sub {
+			if !isSafePureASCIIRE2(sub) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func hasOnlyJSIdenticalEscapes(source string) bool {
+	for i := 0; i < len(source); i++ {
+		if source[i] == '[' && i+1 < len(source) && source[i+1] == ':' {
+			return false
+		}
+		if source[i] == '(' && i+1 < len(source) && source[i+1] == '?' {
+			return false
+		}
+		if source[i] == '\\' {
+			i++
+			if i >= len(source) {
+				return false
+			}
+			switch source[i] {
+			case 'd', 'w', 't', 'n', 'r', 'f',
+				'\\', '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/', '-':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type asciiByteSet [2]uint64
+
+func (b *asciiByteSet) set(c byte) {
+	if c < 64 {
+		b[0] |= 1 << c
+	} else if c < 128 {
+		b[1] |= 1 << (c - 64)
+	}
+}
+
+func (b asciiByteSet) has(c byte) bool {
+	if c < 64 {
+		return b[0]&(1<<c) != 0
+	}
+	if c < 128 {
+		return b[1]&(1<<(c-64)) != 0
+	}
+	return false
+}
+
+func (b asciiByteSet) overlaps(other asciiByteSet) bool {
+	return (b[0]&other[0]) != 0 || (b[1]&other[1]) != 0
+}
+
+func (b asciiByteSet) union(other asciiByteSet) asciiByteSet {
+	return asciiByteSet{b[0] | other[0], b[1] | other[1]}
+}
+
+// Verify that an unanchored sub-expression uses only pure ASCII greedy constructs
+// with pairwise-disjoint non-nullable alternation first-byte sets, guaranteeing
+// that DFA longest-match equals JS leftmost-first semantics on every input.
+func isGreedyUnambiguousASCII(re *syntax.Regexp) (bool, asciiByteSet, bool) {
+	var zero asciiByteSet
+	if re == nil || re.Flags&(syntax.NonGreedy|syntax.FoldCase) != 0 {
+		return false, zero, false
+	}
+	switch re.Op {
+	case syntax.OpEmptyMatch:
+		return true, zero, true
+	case syntax.OpLiteral:
+		if len(re.Rune) == 0 {
+			return true, zero, true
+		}
+		for _, r := range re.Rune {
+			if r < 0 || r >= 128 {
+				return false, zero, false
+			}
+		}
+		var fs asciiByteSet
+		fs.set(byte(re.Rune[0]))
+		return false, fs, true
+	case syntax.OpCharClass:
+		if len(re.Rune) == 0 || len(re.Rune)%2 != 0 {
+			return false, zero, false
+		}
+		var fs asciiByteSet
+		for i := 0; i < len(re.Rune); i += 2 {
+			lo, hi := re.Rune[i], re.Rune[i+1]
+			if lo < 0 || hi >= 128 || lo > hi {
+				return false, zero, false
+			}
+			for r := lo; r <= hi; r++ {
+				fs.set(byte(r))
+			}
+		}
+		return false, fs, true
+	case syntax.OpCapture:
+		if len(re.Sub) != 1 {
+			return false, zero, false
+		}
+		return isGreedyUnambiguousASCII(re.Sub[0])
+	case syntax.OpQuest, syntax.OpStar:
+		if len(re.Sub) != 1 {
+			return false, zero, false
+		}
+		_, fs, ok := isGreedyUnambiguousASCII(re.Sub[0])
+		return true, fs, ok
+	case syntax.OpPlus:
+		if len(re.Sub) != 1 {
+			return false, zero, false
+		}
+		return isGreedyUnambiguousASCII(re.Sub[0])
+	case syntax.OpRepeat:
+		if len(re.Sub) != 1 || re.Min < 0 {
+			return false, zero, false
+		}
+		null, fs, ok := isGreedyUnambiguousASCII(re.Sub[0])
+		return re.Min == 0 || null, fs, ok
+	case syntax.OpConcat:
+		null := true
+		var fs asciiByteSet
+		for _, sub := range re.Sub {
+			sn, sf, ok := isGreedyUnambiguousASCII(sub)
+			if !ok {
+				return false, zero, false
+			}
+			if null {
+				fs = fs.union(sf)
+			}
+			null = null && sn
+		}
+		return null, fs, true
+	case syntax.OpAlternate:
+		var fs asciiByteSet
+		for _, sub := range re.Sub {
+			sn, sf, ok := isGreedyUnambiguousASCII(sub)
+			if !ok || sn || fs.overlaps(sf) {
+				return false, zero, false
+			}
+			fs = fs.union(sf)
+		}
+		return false, fs, true
+	default:
+		return false, zero, false
+	}
+}
+
+func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
+	if (flags != "" && flags != "u") || !hasOnlyJSIdenticalEscapes(source) {
+		return nil
+	}
+	parsed, err := syntax.Parse(source, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	// Strip a single leading ^ anchor; reject unanchored or multi-anchor expressions.
+	var body *syntax.Regexp
+	switch parsed.Op {
+	case syntax.OpBeginText:
+		body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
+	case syntax.OpConcat:
+		if len(parsed.Sub) == 0 || parsed.Sub[0].Op != syntax.OpBeginText {
+			return nil
+		}
+		if len(parsed.Sub) == 1 {
+			body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
+		} else if len(parsed.Sub) == 2 {
+			body = parsed.Sub[1]
+		} else {
+			body = &syntax.Regexp{Op: syntax.OpConcat, Sub: parsed.Sub[1:]}
+		}
+	default:
+		return nil
+	}
+	if _, _, ok := isGreedyUnambiguousASCII(body); !ok {
+		return nil
+	}
+	prog, err := syntax.Compile(body.Simplify())
+	if err != nil || len(prog.Inst) == 0 || len(prog.Inst) > 64 {
+		return nil
+	}
+	nInst := len(prog.Inst)
+	var matchMask uint64
+	byteSets := make([]asciiByteSet, nInst)
+	isRuneInst := make([]bool, nInst)
+	for pc := 0; pc < nInst; pc++ {
+		inst := &prog.Inst[pc]
+		switch inst.Op {
+		case syntax.InstFail, syntax.InstNop, syntax.InstCapture, syntax.InstAlt:
+		case syntax.InstMatch:
+			matchMask |= 1 << uint(pc)
+		case syntax.InstRune1:
+			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 || len(inst.Rune) != 1 || inst.Rune[0] < 0 || inst.Rune[0] >= 128 {
+				return nil
+			}
+			byteSets[pc].set(byte(inst.Rune[0]))
+			isRuneInst[pc] = true
+		case syntax.InstRune:
+			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 || len(inst.Rune) == 0 || len(inst.Rune)%2 != 0 {
+				return nil
+			}
+			for i := 0; i < len(inst.Rune); i += 2 {
+				lo, hi := inst.Rune[i], inst.Rune[i+1]
+				if lo < 0 || hi >= 128 || lo > hi {
+					return nil
+				}
+				for r := lo; r <= hi; r++ {
+					byteSets[pc].set(byte(r))
+				}
+			}
+			isRuneInst[pc] = true
+		default:
+			return nil
+		}
+	}
+	epsClosure := func(mask uint64) uint64 {
+		queue := mask
+		visited := mask
+		for queue != 0 {
+			bit := queue & -queue
+			queue ^= bit
+			pc := 0
+			for tmp := bit; tmp > 1; tmp >>= 1 {
+				pc++
+			}
+			inst := &prog.Inst[pc]
+			switch inst.Op {
+			case syntax.InstNop, syntax.InstCapture:
+				next := uint64(1) << inst.Out
+				if visited&next == 0 {
+					visited |= next
+					queue |= next
+				}
+			case syntax.InstAlt:
+				n1 := uint64(1) << inst.Out
+				if visited&n1 == 0 {
+					visited |= n1
+					queue |= n1
+				}
+				n2 := uint64(1) << inst.Arg
+				if visited&n2 == 0 {
+					visited |= n2
+					queue |= n2
+				}
+			}
+		}
+		return visited
+	}
+	nextAfterRune := make([]uint64, nInst)
+	for pc := 0; pc < nInst; pc++ {
+		if isRuneInst[pc] {
+			nextAfterRune[pc] = epsClosure(uint64(1) << prog.Inst[pc].Out)
+		}
+	}
+	startMask := epsClosure(uint64(1) << uint(prog.Start))
+	stateOf := map[uint64]uint8{startMask: 1}
+	masks := []uint64{0, startMask}
+	trans := make([][128]uint8, 2)
+	accept := []bool{false, (startMask & matchMask) != 0}
+	for s := 1; s < len(masks); s++ {
+		m := masks[s]
+		for c := 0; c < 128; c++ {
+			var next uint64
+			for tmp := m; tmp != 0; {
+				bit := tmp & -tmp
+				tmp ^= bit
+				pc := 0
+				for b := bit; b > 1; b >>= 1 {
+					pc++
+				}
+				if isRuneInst[pc] && byteSets[pc].has(byte(c)) {
+					next |= nextAfterRune[pc]
+				}
+			}
+			if next == 0 {
+				continue
+			}
+			id, ok := stateOf[next]
+			if !ok {
+				if len(masks) >= 255 {
+					return nil
+				}
+				id = uint8(len(masks))
+				stateOf[next] = id
+				masks = append(masks, next)
+				trans = append(trans, [128]uint8{})
+				accept = append(accept, (next&matchMask) != 0)
+			}
+			trans[s][c] = id
+		}
+	}
+	return &asciiDFA{trans: trans, accept: accept}
+}
+
 func regexCST(source, flags string) *regexp.Regexp {
+	if flags == "" || flags == "u" {
+		// Reject inline RE2 flag groups, POSIX classes, and escapes not identical in JS (e.g. \s, \A, \z).
+		if hasOnlyJSIdenticalEscapes(source) {
+			if parsed, err := syntax.Parse(source, syntax.Perl); err == nil && isSafePureASCIIRE2(parsed) {
+				if re, err := regexp.Compile(source); err == nil {
+					return re
+				}
+			}
+		}
+	}
 	if flags != "u" {
 		return nil
 	}
@@ -448,7 +816,26 @@ type WholeMatchResult struct {
 	Text    string
 }
 
+func (r *GoRegex) MatchWhole(s string) (string, bool) {
+	if r.dfa != nil {
+		end := r.dfa.matchPrefix(s)
+		if end < 0 {
+			return "", false
+		}
+		return s[:end], true
+	}
+	res := MatchWholeImpl(r, s)
+	return res.Text, res.Matched
+}
+
 func MatchWholeImpl(r *GoRegex, s string) WholeMatchResult {
+	if r.dfa != nil {
+		end := r.dfa.matchPrefix(s)
+		if end < 0 {
+			return WholeMatchResult{}
+		}
+		return WholeMatchResult{Matched: true, Text: s[:end]}
+	}
 	if r.cst != nil {
 		if !strings.HasPrefix(s, r.cstPrefix) {
 			return WholeMatchResult{}
@@ -615,6 +1002,9 @@ func Split(r *GoRegex, s string) []string {
 }
 
 func Test(r *GoRegex, s string) bool {
+	if r.dfa != nil && r.Re.MatchTimeout == time.Second {
+		return r.dfa.matchPrefix(s) >= 0
+	}
 	return regexFind(r, regexRunes(s, strings.Contains(r.Flags, "u")), 0, strings.Contains(r.Flags, "y")) != nil
 }
 

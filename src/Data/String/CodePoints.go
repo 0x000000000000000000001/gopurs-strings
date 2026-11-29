@@ -4,6 +4,7 @@ import (
 	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // A PureScript String has UTF-16 semantics. A surrogate pair may arrive either
@@ -107,19 +108,21 @@ func _CountPrefix(fallback interface{}, unsafeCodePointAt0 interface{}, pred fun
 	return count
 }
 
-func _FromCodePointArray(singleton interface{}, cps []interface{}) string {
-	runes := make([]rune, len(cps))
-	for i, cp := range cps {
-		switch v := cp.(type) {
-		case int64:
-			runes[i] = rune(v)
-		case float64:
-			runes[i] = rune(v)
-		case int:
-			runes[i] = rune(v)
+func _FromCodePointArray(singleton interface{}, cps []int64) string {
+	if len(cps) == 0 {
+		return ""
+	}
+	buf := make([]byte, 0, len(cps))
+	for _, cp := range cps {
+		if uint64(cp) < 0x80 {
+			buf = append(buf, byte(cp))
+		} else if cp >= 0xD800 && cp <= 0xDFFF {
+			buf = append(buf, 0xED, byte(0xA0|((cp>>6)&0x3F)), byte(0x80|(cp&0x3F)))
+		} else {
+			buf = utf8.AppendRune(buf, rune(cp))
 		}
 	}
-	return encodeWTF8(runes)
+	return unsafe.String(unsafe.SliceData(buf), len(buf))
 }
 
 func _Singleton(fallback interface{}, cp int64) string {

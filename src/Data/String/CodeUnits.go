@@ -79,7 +79,11 @@ func unitBoundary(s string, index int) (offset int, split bool) {
 	if index <= 0 {
 		return 0, false
 	}
-	for i, unit := 0, 0; i < len(s); {
+	ascii := gopurs_runtime.FirstNonASCII(s)
+	if ascii >= index {
+		return index, false
+	}
+	for i, unit := ascii, ascii; i < len(s); {
 		if unit == index {
 			return i, false
 		}

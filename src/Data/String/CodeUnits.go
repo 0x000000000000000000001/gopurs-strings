@@ -36,12 +36,38 @@ func stringUnits(s string) []uint16 {
 	return units
 }
 
+func isIsolatedSurrogateWTF8(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == 0xed && s[i+1] >= 0xa0 && s[i+1] <= 0xbf && s[i+2]&0xc0 == 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 func FromCharArray(a []string) string {
+	totalBytes := 0
+	hasSurrogate := false
+	for _, c := range a {
+		totalBytes += len(c)
+		if len(c) >= 3 && !hasSurrogate && isIsolatedSurrogateWTF8(c) {
+			hasSurrogate = true
+		}
+	}
+	if !hasSurrogate {
+		var b strings.Builder
+		b.Grow(totalBytes)
+		for _, c := range a {
+			b.WriteString(c)
+		}
+		return b.String()
+	}
 	var units []uint16
 	for _, c := range a {
 		units = append(units, stringUnits(c)...)
 	}
 	var b strings.Builder
+	b.Grow(totalBytes)
 	for i := 0; i < len(units); i++ {
 		c := units[i]
 		if c >= 0xd800 && c <= 0xdbff && i+1 < len(units) && units[i+1] >= 0xdc00 && units[i+1] <= 0xdfff {
@@ -57,6 +83,11 @@ func FromCharArray(a []string) string {
 func ToCharArray(str string) []string {
 	arr := make([]string, 0, gopurs_runtime.CountStringCodeUnits(str))
 	for i := 0; i < len(str); {
+		if str[i] < 0x80 {
+			arr = append(arr, str[i:i+1])
+			i++
+			continue
+		}
 		r, size := decodeUnitRune(str[i:])
 		if r > 0xffff {
 			hi, lo := utf16.EncodeRune(r)

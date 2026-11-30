@@ -90,8 +90,18 @@ type GoRegex struct {
 	names     map[string]int
 	cst       *regexp.Regexp
 	cstPrefix string
+	re2       *regexp.Regexp
 	dfa       *asciiDFA
 	searchDFA *asciiDFA
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // Matching runs on UTF-16 units without u, and Unicode scalars with u. Keep
@@ -367,13 +377,14 @@ func RegexImpl(left func(string) any, right func(any) any, source string, flags 
 		}
 	}
 	cst := regexCST(source, canonicalFlags)
+	re2 := regexPureASCIIRE2(source, canonicalFlags)
 	dfaSource := regexDFASource(source, canonicalFlags)
 	dfa := compileAnchoredASCIIDFA(dfaSource, canonicalFlags)
 	var searchDFA *asciiDFA
 	if dfa == nil {
 		searchDFA = compileUnanchoredASCIIDFA(dfaSource, canonicalFlags)
 	}
-	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), dfa: dfa, searchDFA: searchDFA})
+	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), re2: re2, dfa: dfa, searchDFA: searchDFA})
 }
 
 // Only these exact, Unicode-only lexer expressions use Go's linear engine.
@@ -786,6 +797,24 @@ func compileUnanchoredASCIIDFA(source, flags string) *asciiDFA {
 	return compileASCIIDFAFromBody(parsed, fs, na)
 }
 
+func regexPureASCIIRE2(source, flags string) *regexp.Regexp {
+	if flags != "" && flags != "g" && flags != "u" && flags != "gu" {
+		return nil
+	}
+	if !hasOnlyJSIdenticalEscapes(source, false) {
+		return nil
+	}
+	parsed, err := syntax.Parse(source, syntax.Perl)
+	if err != nil || !isSafePureASCIIRE2(parsed) {
+		return nil
+	}
+	re, err := regexp.Compile(source)
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
 func regexCST(source, flags string) *regexp.Regexp {
 	if flags == "" || flags == "u" {
 		// Reject inline RE2 flag groups, POSIX classes, and escapes not identical in JS (e.g. \s, \A, \z).
@@ -935,6 +964,32 @@ func _Match(just func(any) any, nothing any, r *GoRegex, s string) any {
 		}
 		return just(out)
 	}
+	if r.re2 != nil && r.Re.MatchTimeout == time.Second && isPureASCII(s) {
+		if !r.Global {
+			locs := r.re2.FindStringSubmatchIndex(s)
+			if locs == nil {
+				return nothing
+			}
+			out := make([]any, len(locs)/2)
+			for i := range out {
+				if locs[2*i] < 0 {
+					out[i] = nothing
+				} else {
+					out[i] = just(s[locs[2*i]:locs[2*i+1]])
+				}
+			}
+			return just(out)
+		}
+		allLocs := r.re2.FindAllStringIndex(s, -1)
+		if len(allLocs) == 0 {
+			return nothing
+		}
+		out := make([]any, len(allLocs))
+		for i, loc := range allLocs {
+			out[i] = just(s[loc[0]:loc[1]])
+		}
+		return just(out)
+	}
 	input := regexRunes(s, strings.Contains(r.Flags, "u"))
 	matches := regexMatches(r, input, r.Global)
 	if len(matches) == 0 {
@@ -1021,6 +1076,13 @@ func MatchWholeImpl(r *GoRegex, s string) WholeMatchResult {
 }
 
 func _Search(just func(any) any, nothing any, r *GoRegex, s string) any {
+	if r.re2 != nil && r.Re.MatchTimeout == time.Second && isPureASCII(s) {
+		loc := r.re2.FindStringIndex(s)
+		if loc == nil {
+			return nothing
+		}
+		return just(loc[0])
+	}
 	input := regexRunes(s, strings.Contains(r.Flags, "u"))
 	m := regexFind(r, input, 0, strings.Contains(r.Flags, "y"))
 	if m == nil {
@@ -1052,6 +1114,46 @@ func regexReplace(r *GoRegex, s string, replacement func(*regexp2.Match, []rune)
 }
 
 func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func([]any) string, s string) string {
+	if r.re2 != nil && r.Re.MatchTimeout == time.Second && isPureASCII(s) {
+		var allLocs [][]int
+		if r.Global {
+			allLocs = r.re2.FindAllStringSubmatchIndex(s, -1)
+		} else if loc := r.re2.FindStringSubmatchIndex(s); loc != nil {
+			allLocs = [][]int{loc}
+		}
+		if len(allLocs) == 0 {
+			return s
+		}
+		nGroups := r.re2.NumSubexp()
+		var b strings.Builder
+		b.Grow(len(s))
+		end := 0
+		outASCII := true
+		for _, loc := range allLocs {
+			b.WriteString(s[end:loc[0]])
+			groups := make([]any, nGroups)
+			for g := 1; g <= nGroups; g++ {
+				lo, hi := loc[2*g], loc[2*g+1]
+				if lo < 0 {
+					groups[g-1] = nothing
+				} else {
+					groups[g-1] = just(s[lo:hi])
+				}
+			}
+			rep := f(s[loc[0]:loc[1]])(groups)
+			if outASCII && !isPureASCII(rep) {
+				outASCII = false
+			}
+			b.WriteString(rep)
+			end = loc[1]
+		}
+		b.WriteString(s[end:])
+		out := b.String()
+		if outASCII {
+			return out
+		}
+		return regexString(regexRunes(out, false))
+	}
 	return regexReplace(r, s, func(m *regexp2.Match, _ []rune) string {
 		return f(regexString(m.Runes()))(regexGroups(m, just, nothing)[1:])
 	})
@@ -1114,6 +1216,15 @@ func Replace(r *GoRegex, replacement string, s string) string {
 			if end >= 0 {
 				return replacement + s[end:]
 			}
+		} else if r.re2 != nil && isPureASCII(s) && isPureASCII(replacement) && r.Re.MatchTimeout == time.Second {
+			if !r.Global {
+				loc := r.re2.FindStringIndex(s)
+				if loc == nil {
+					return s
+				}
+				return s[:loc[0]] + replacement + s[loc[1]:]
+			}
+			return r.re2.ReplaceAllLiteralString(s, replacement)
 		}
 		return regexReplace(r, s, func(_ *regexp2.Match, _ []rune) string {
 			return replacement
@@ -1229,6 +1340,8 @@ func Test(r *GoRegex, s string) bool {
 			if start == -1 {
 				return false
 			}
+		} else if r.re2 != nil && isPureASCII(s) {
+			return r.re2.MatchString(s)
 		}
 	}
 	return regexFind(r, regexRunes(s, strings.Contains(r.Flags, "u")), 0, strings.Contains(r.Flags, "y")) != nil

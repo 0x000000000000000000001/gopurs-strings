@@ -17,10 +17,16 @@ import (
 // ECMAScript mode is a compatibility subset, not a complete JS RegExp engine.
 // See docs/go-regex.md for the qualified cases and explicit limitations.
 type asciiDFA struct {
-	trans  [][128]uint8
-	accept []bool
+	trans         [][128]uint8
+	accept        []bool
+	hasNonASCII   []bool
+	firstBytes    asciiByteSet
+	nonASCIIStart bool
 }
 
+// matchPrefix returns >= 0 for exact ASCII match length, -1 for definite no-match,
+// and -2 if a non-ASCII byte was encountered in a state with non-ASCII transitions
+// (caller must fall back to the full Unicode engine).
 func (d *asciiDFA) matchPrefix(s string) int {
 	state := uint8(1)
 	last := -1
@@ -29,9 +35,13 @@ func (d *asciiDFA) matchPrefix(s string) int {
 		last = 0
 	}
 	trans := d.trans
+	hasNonASCII := d.hasNonASCII
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 128 {
+			if hasNonASCII[state] {
+				return -2
+			}
 			break
 		}
 		state = trans[state][c]
@@ -45,6 +55,33 @@ func (d *asciiDFA) matchPrefix(s string) int {
 	return last
 }
 
+// findFirst finds the leftmost match of an unanchored non-nullable DFA.
+// Returns (start, end) >= 0 on match, (-1, -1) on definite no-match, or (-2, -2) to fall back.
+func (d *asciiDFA) findFirst(s string) (int, int) {
+	first := d.firstBytes
+	nonASCIIStart := d.nonASCIIStart
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 128 {
+			if nonASCIIStart {
+				return -2, -2
+			}
+			continue
+		}
+		if !first.has(c) {
+			continue
+		}
+		m := d.matchPrefix(s[i:])
+		if m == -2 {
+			return -2, -2
+		}
+		if m >= 0 {
+			return i, i + m
+		}
+	}
+	return -1, -1
+}
+
 type GoRegex struct {
 	Re        *regexp2.Regexp
 	Global    bool
@@ -54,6 +91,7 @@ type GoRegex struct {
 	cst       *regexp.Regexp
 	cstPrefix string
 	dfa       *asciiDFA
+	searchDFA *asciiDFA
 }
 
 // Matching runs on UTF-16 units without u, and Unicode scalars with u. Keep
@@ -329,8 +367,13 @@ func RegexImpl(left func(string) any, right func(any) any, source string, flags 
 		}
 	}
 	cst := regexCST(source, canonicalFlags)
-	dfa := compileAnchoredASCIIDFA(source, canonicalFlags)
-	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), dfa: dfa})
+	dfaSource := regexDFASource(source, canonicalFlags)
+	dfa := compileAnchoredASCIIDFA(dfaSource, canonicalFlags)
+	var searchDFA *asciiDFA
+	if dfa == nil {
+		searchDFA = compileUnanchoredASCIIDFA(dfaSource, canonicalFlags)
+	}
+	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), dfa: dfa, searchDFA: searchDFA})
 }
 
 // Only these exact, Unicode-only lexer expressions use Go's linear engine.
@@ -376,13 +419,27 @@ func isSafePureASCIIRE2(re *syntax.Regexp) bool {
 	}
 }
 
-func hasOnlyJSIdenticalEscapes(source string) bool {
+func isSupportedUnicodeProperty(prop string) bool {
+	switch prop {
+	case "Lu", "Ll", "L", "N", "Nd", "P", "S", "Z", "Zs":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasOnlyJSIdenticalEscapes(source string, allowUnicodeProp bool) bool {
 	for i := 0; i < len(source); i++ {
 		if source[i] == '[' && i+1 < len(source) && source[i+1] == ':' {
 			return false
 		}
 		if source[i] == '(' && i+1 < len(source) && source[i+1] == '?' {
-			return false
+			// Allow non-capturing groups (?:...); reject lookarounds, flags, named groups.
+			if i+2 >= len(source) || source[i+2] != ':' {
+				return false
+			}
+			i += 2
+			continue
 		}
 		if source[i] == '\\' {
 			i++
@@ -392,12 +449,29 @@ func hasOnlyJSIdenticalEscapes(source string) bool {
 			switch source[i] {
 			case 'd', 'w', 't', 'n', 'r', 'f',
 				'\\', '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/', '-':
+			case 'p':
+				if !allowUnicodeProp || i+1 >= len(source) || source[i+1] != '{' {
+					return false
+				}
+				closeIdx := strings.IndexByte(source[i+2:], '}')
+				if closeIdx < 0 || !isSupportedUnicodeProperty(source[i+2:i+2+closeIdx]) {
+					return false
+				}
+				i += 2 + closeIdx
 			default:
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func regexDFASource(source, flags string) string {
+	if flags == "u" && source == `^(?:(?:[:!#$%&*+./<=>?@\\^|~-]|(?!\p{P})\p{S})+)` {
+		// P and S are disjoint; the negative lookahead is redundant.
+		return `^(?:(?:[:!#$%&*+./<=>?@\\^|~-]|\p{S})+)`
+	}
+	return source
 }
 
 type asciiByteSet [2]uint64
@@ -428,131 +502,116 @@ func (b asciiByteSet) union(other asciiByteSet) asciiByteSet {
 	return asciiByteSet{b[0] | other[0], b[1] | other[1]}
 }
 
-// Verify that an unanchored sub-expression uses only pure ASCII greedy constructs
-// with pairwise-disjoint non-nullable alternation first-byte sets, guaranteeing
-// that DFA longest-match equals JS leftmost-first semantics on every input.
-func isGreedyUnambiguousASCII(re *syntax.Regexp) (bool, asciiByteSet, bool) {
+// Verify that an unanchored sub-expression uses only greedy constructs with
+// pairwise-disjoint non-nullable alternation first-byte sets on ASCII, guaranteeing
+// that DFA longest-match equals JS leftmost-first semantics on every ASCII input
+// (while any non-ASCII byte hitting a non-ASCII transition returns -2 to fall back).
+func isGreedyUnambiguousASCII(re *syntax.Regexp) (bool, asciiByteSet, bool, bool) {
 	var zero asciiByteSet
 	if re == nil || re.Flags&(syntax.NonGreedy|syntax.FoldCase) != 0 {
-		return false, zero, false
+		return false, zero, false, false
 	}
 	switch re.Op {
 	case syntax.OpEmptyMatch:
-		return true, zero, true
+		return true, zero, false, true
 	case syntax.OpLiteral:
 		if len(re.Rune) == 0 {
-			return true, zero, true
+			return true, zero, false, true
 		}
 		for _, r := range re.Rune {
 			if r < 0 || r >= 128 {
-				return false, zero, false
+				return false, zero, false, false
 			}
 		}
 		var fs asciiByteSet
 		fs.set(byte(re.Rune[0]))
-		return false, fs, true
+		return false, fs, false, true
 	case syntax.OpCharClass:
 		if len(re.Rune) == 0 || len(re.Rune)%2 != 0 {
-			return false, zero, false
+			return false, zero, false, false
 		}
 		var fs asciiByteSet
+		hasNonASCII := false
 		for i := 0; i < len(re.Rune); i += 2 {
 			lo, hi := re.Rune[i], re.Rune[i+1]
-			if lo < 0 || hi >= 128 || lo > hi {
-				return false, zero, false
+			if lo < 0 || lo > hi {
+				return false, zero, false, false
 			}
-			for r := lo; r <= hi; r++ {
+			if hi >= 128 {
+				hasNonASCII = true
+			}
+			asciiHi := hi
+			if asciiHi >= 128 {
+				asciiHi = 127
+			}
+			for r := lo; r <= asciiHi; r++ {
 				fs.set(byte(r))
 			}
 		}
-		return false, fs, true
+		return false, fs, hasNonASCII, true
 	case syntax.OpCapture:
 		if len(re.Sub) != 1 {
-			return false, zero, false
+			return false, zero, false, false
 		}
 		return isGreedyUnambiguousASCII(re.Sub[0])
 	case syntax.OpQuest, syntax.OpStar:
 		if len(re.Sub) != 1 {
-			return false, zero, false
+			return false, zero, false, false
 		}
-		_, fs, ok := isGreedyUnambiguousASCII(re.Sub[0])
-		return true, fs, ok
+		_, fs, na, ok := isGreedyUnambiguousASCII(re.Sub[0])
+		return true, fs, na, ok
 	case syntax.OpPlus:
 		if len(re.Sub) != 1 {
-			return false, zero, false
+			return false, zero, false, false
 		}
 		return isGreedyUnambiguousASCII(re.Sub[0])
 	case syntax.OpRepeat:
 		if len(re.Sub) != 1 || re.Min < 0 {
-			return false, zero, false
+			return false, zero, false, false
 		}
-		null, fs, ok := isGreedyUnambiguousASCII(re.Sub[0])
-		return re.Min == 0 || null, fs, ok
+		null, fs, na, ok := isGreedyUnambiguousASCII(re.Sub[0])
+		return re.Min == 0 || null, fs, na, ok
 	case syntax.OpConcat:
 		null := true
 		var fs asciiByteSet
+		na := false
 		for _, sub := range re.Sub {
-			sn, sf, ok := isGreedyUnambiguousASCII(sub)
+			sn, sf, sna, ok := isGreedyUnambiguousASCII(sub)
 			if !ok {
-				return false, zero, false
+				return false, zero, false, false
 			}
 			if null {
 				fs = fs.union(sf)
+				na = na || sna
 			}
 			null = null && sn
 		}
-		return null, fs, true
+		return null, fs, na, true
 	case syntax.OpAlternate:
 		var fs asciiByteSet
+		na := false
 		for _, sub := range re.Sub {
-			sn, sf, ok := isGreedyUnambiguousASCII(sub)
-			if !ok || sn || fs.overlaps(sf) {
-				return false, zero, false
+			sn, sf, sna, ok := isGreedyUnambiguousASCII(sub)
+			if !ok || sn || fs.overlaps(sf) || (na && sna) {
+				return false, zero, false, false
 			}
 			fs = fs.union(sf)
+			na = na || sna
 		}
-		return false, fs, true
+		return false, fs, na, true
 	default:
-		return false, zero, false
+		return false, zero, false, false
 	}
 }
 
-func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
-	if (flags != "" && flags != "u") || !hasOnlyJSIdenticalEscapes(source) {
-		return nil
-	}
-	parsed, err := syntax.Parse(source, syntax.Perl)
-	if err != nil {
-		return nil
-	}
-	// Strip a single leading ^ anchor; reject unanchored or multi-anchor expressions.
-	var body *syntax.Regexp
-	switch parsed.Op {
-	case syntax.OpBeginText:
-		body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
-	case syntax.OpConcat:
-		if len(parsed.Sub) == 0 || parsed.Sub[0].Op != syntax.OpBeginText {
-			return nil
-		}
-		if len(parsed.Sub) == 1 {
-			body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
-		} else if len(parsed.Sub) == 2 {
-			body = parsed.Sub[1]
-		} else {
-			body = &syntax.Regexp{Op: syntax.OpConcat, Sub: parsed.Sub[1:]}
-		}
-	default:
-		return nil
-	}
-	if _, _, ok := isGreedyUnambiguousASCII(body); !ok {
-		return nil
-	}
+func compileASCIIDFAFromBody(body *syntax.Regexp, firstBytes asciiByteSet, nonASCIIStart bool) *asciiDFA {
 	prog, err := syntax.Compile(body.Simplify())
 	if err != nil || len(prog.Inst) == 0 || len(prog.Inst) > 64 {
 		return nil
 	}
 	nInst := len(prog.Inst)
 	var matchMask uint64
+	var nonASCIIMask uint64
 	byteSets := make([]asciiByteSet, nInst)
 	isRuneInst := make([]bool, nInst)
 	for pc := 0; pc < nInst; pc++ {
@@ -562,10 +621,14 @@ func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
 		case syntax.InstMatch:
 			matchMask |= 1 << uint(pc)
 		case syntax.InstRune1:
-			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 || len(inst.Rune) != 1 || inst.Rune[0] < 0 || inst.Rune[0] >= 128 {
+			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 || len(inst.Rune) != 1 || inst.Rune[0] < 0 {
 				return nil
 			}
-			byteSets[pc].set(byte(inst.Rune[0]))
+			if inst.Rune[0] >= 128 {
+				nonASCIIMask |= 1 << uint(pc)
+			} else {
+				byteSets[pc].set(byte(inst.Rune[0]))
+			}
 			isRuneInst[pc] = true
 		case syntax.InstRune:
 			if syntax.Flags(inst.Arg)&syntax.FoldCase != 0 || len(inst.Rune) == 0 || len(inst.Rune)%2 != 0 {
@@ -573,10 +636,17 @@ func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
 			}
 			for i := 0; i < len(inst.Rune); i += 2 {
 				lo, hi := inst.Rune[i], inst.Rune[i+1]
-				if lo < 0 || hi >= 128 || lo > hi {
+				if lo < 0 || lo > hi {
 					return nil
 				}
-				for r := lo; r <= hi; r++ {
+				if hi >= 128 {
+					nonASCIIMask |= 1 << uint(pc)
+				}
+				asciiHi := hi
+				if asciiHi >= 128 {
+					asciiHi = 127
+				}
+				for r := lo; r <= asciiHi; r++ {
 					byteSets[pc].set(byte(r))
 				}
 			}
@@ -629,6 +699,7 @@ func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
 	masks := []uint64{0, startMask}
 	trans := make([][128]uint8, 2)
 	accept := []bool{false, (startMask & matchMask) != 0}
+	hasNonASCII := []bool{false, (startMask & nonASCIIMask) != 0}
 	for s := 1; s < len(masks); s++ {
 		m := masks[s]
 		for c := 0; c < 128; c++ {
@@ -657,17 +728,68 @@ func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
 				masks = append(masks, next)
 				trans = append(trans, [128]uint8{})
 				accept = append(accept, (next&matchMask) != 0)
+				hasNonASCII = append(hasNonASCII, (next&nonASCIIMask) != 0)
 			}
 			trans[s][c] = id
 		}
 	}
-	return &asciiDFA{trans: trans, accept: accept}
+	return &asciiDFA{trans: trans, accept: accept, hasNonASCII: hasNonASCII, firstBytes: firstBytes, nonASCIIStart: nonASCIIStart}
+}
+
+func compileAnchoredASCIIDFA(source, flags string) *asciiDFA {
+	if (flags != "" && flags != "u") || !hasOnlyJSIdenticalEscapes(source, flags == "u") {
+		return nil
+	}
+	parsed, err := syntax.Parse(source, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	// Strip a single leading ^ anchor; reject unanchored or multi-anchor expressions.
+	var body *syntax.Regexp
+	switch parsed.Op {
+	case syntax.OpBeginText:
+		body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
+	case syntax.OpConcat:
+		if len(parsed.Sub) == 0 || parsed.Sub[0].Op != syntax.OpBeginText {
+			return nil
+		}
+		if len(parsed.Sub) == 1 {
+			body = &syntax.Regexp{Op: syntax.OpEmptyMatch}
+		} else if len(parsed.Sub) == 2 {
+			body = parsed.Sub[1]
+		} else {
+			body = &syntax.Regexp{Op: syntax.OpConcat, Sub: parsed.Sub[1:]}
+		}
+	default:
+		return nil
+	}
+	_, fs, na, ok := isGreedyUnambiguousASCII(body)
+	if !ok {
+		return nil
+	}
+	return compileASCIIDFAFromBody(body, fs, na)
+}
+
+func compileUnanchoredASCIIDFA(source, flags string) *asciiDFA {
+	isUnicode := strings.Contains(flags, "u")
+	if (flags != "" && flags != "g" && flags != "u" && flags != "gu") || !hasOnlyJSIdenticalEscapes(source, isUnicode) {
+		return nil
+	}
+	parsed, err := syntax.Parse(source, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	null, fs, na, ok := isGreedyUnambiguousASCII(parsed)
+	if !ok || null {
+		return nil
+	}
+	return compileASCIIDFAFromBody(parsed, fs, na)
 }
 
 func regexCST(source, flags string) *regexp.Regexp {
 	if flags == "" || flags == "u" {
 		// Reject inline RE2 flag groups, POSIX classes, and escapes not identical in JS (e.g. \s, \A, \z).
-		if hasOnlyJSIdenticalEscapes(source) {
+		if hasOnlyJSIdenticalEscapes(source, false) {
 			if parsed, err := syntax.Parse(source, syntax.Perl); err == nil && isSafePureASCIIRE2(parsed) {
 				if re, err := regexp.Compile(source); err == nil {
 					return re
@@ -776,6 +898,25 @@ func regexGroups(m *regexp2.Match, just func(any) any, nothing any) []any {
 }
 
 func _Match(just func(any) any, nothing any, r *GoRegex, s string) any {
+	if !r.Global && r.Re.MatchTimeout == time.Second && len(r.Re.GetGroupNumbers()) == 1 {
+		if r.dfa != nil {
+			end := r.dfa.matchPrefix(s)
+			if end == -1 {
+				return nothing
+			}
+			if end >= 0 {
+				return just([]any{just(s[:end])})
+			}
+		} else if r.searchDFA != nil {
+			start, end := r.searchDFA.findFirst(s)
+			if start == -1 {
+				return nothing
+			}
+			if start >= 0 {
+				return just([]any{just(s[start:end])})
+			}
+		}
+	}
 	if r.cst != nil {
 		if !strings.HasPrefix(s, r.cstPrefix) {
 			return nothing
@@ -819,10 +960,12 @@ type WholeMatchResult struct {
 func (r *GoRegex) MatchWhole(s string) (string, bool) {
 	if r.dfa != nil {
 		end := r.dfa.matchPrefix(s)
-		if end < 0 {
+		if end >= 0 {
+			return s[:end], true
+		}
+		if end == -1 {
 			return "", false
 		}
-		return s[:end], true
 	}
 	res := MatchWholeImpl(r, s)
 	return res.Text, res.Matched
@@ -831,10 +974,21 @@ func (r *GoRegex) MatchWhole(s string) (string, bool) {
 func MatchWholeImpl(r *GoRegex, s string) WholeMatchResult {
 	if r.dfa != nil {
 		end := r.dfa.matchPrefix(s)
-		if end < 0 {
+		if end >= 0 {
+			return WholeMatchResult{Matched: true, Text: s[:end]}
+		}
+		if end == -1 {
 			return WholeMatchResult{}
 		}
-		return WholeMatchResult{Matched: true, Text: s[:end]}
+	}
+	if r.searchDFA != nil && !r.Global {
+		start, end := r.searchDFA.findFirst(s)
+		if start >= 0 {
+			return WholeMatchResult{Matched: true, Text: s[start:end]}
+		}
+		if start == -1 {
+			return WholeMatchResult{}
+		}
 	}
 	if r.cst != nil {
 		if !strings.HasPrefix(s, r.cstPrefix) {
@@ -903,8 +1057,64 @@ func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func
 	})
 }
 
+func (r *GoRegex) ReplaceFast(replacement, s string) string {
+	return Replace(r, replacement, s)
+}
+
+func (r *GoRegex) TestFast(s string) bool {
+	return Test(r, s)
+}
+
 func Replace(r *GoRegex, replacement string, s string) string {
 	if !strings.Contains(replacement, "$") {
+		if r.searchDFA != nil {
+			if !r.Global {
+				start, end := r.searchDFA.findFirst(s)
+				if start == -1 {
+					return s
+				}
+				if start >= 0 {
+					return s[:start] + replacement + s[end:]
+				}
+			} else {
+				var b strings.Builder
+				pos := 0
+				ok := true
+				matched := false
+				for pos < len(s) {
+					start, end := r.searchDFA.findFirst(s[pos:])
+					if start == -2 {
+						ok = false
+						break
+					}
+					if start == -1 {
+						break
+					}
+					if !matched {
+						b.Grow(len(s))
+						matched = true
+					}
+					b.WriteString(s[pos : pos+start])
+					b.WriteString(replacement)
+					pos += end
+				}
+				if ok {
+					if !matched {
+						return s
+					}
+					b.WriteString(s[pos:])
+					return b.String()
+				}
+			}
+		} else if r.dfa != nil && !r.Global {
+			end := r.dfa.matchPrefix(s)
+			if end == -1 {
+				return s
+			}
+			if end >= 0 {
+				return replacement + s[end:]
+			}
+		}
 		return regexReplace(r, s, func(_ *regexp2.Match, _ []rune) string {
 			return replacement
 		})
@@ -1002,8 +1212,24 @@ func Split(r *GoRegex, s string) []string {
 }
 
 func Test(r *GoRegex, s string) bool {
-	if r.dfa != nil && r.Re.MatchTimeout == time.Second {
-		return r.dfa.matchPrefix(s) >= 0
+	if r.Re.MatchTimeout == time.Second {
+		if r.dfa != nil {
+			end := r.dfa.matchPrefix(s)
+			if end >= 0 {
+				return true
+			}
+			if end == -1 {
+				return false
+			}
+		} else if r.searchDFA != nil {
+			start, _ := r.searchDFA.findFirst(s)
+			if start >= 0 {
+				return true
+			}
+			if start == -1 {
+				return false
+			}
+		}
 	}
 	return regexFind(r, regexRunes(s, strings.Contains(r.Flags, "u")), 0, strings.Contains(r.Flags, "y")) != nil
 }

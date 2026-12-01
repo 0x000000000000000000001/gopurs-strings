@@ -83,16 +83,17 @@ func (d *asciiDFA) findFirst(s string) (int, int) {
 }
 
 type GoRegex struct {
-	Re        *regexp2.Regexp
-	Global    bool
-	Flags     string
-	Source    string
-	names     map[string]int
-	cst       *regexp.Regexp
-	cstPrefix string
-	re2       *regexp.Regexp
-	dfa       *asciiDFA
-	searchDFA *asciiDFA
+	Re             *regexp2.Regexp
+	Global         bool
+	Flags          string
+	Source         string
+	names          map[string]int
+	cst            *regexp.Regexp
+	cstPrefix      string
+	re2            *regexp.Regexp
+	dfa            *asciiDFA
+	searchDFA      *asciiDFA
+	linearCaptures *linearCapturePlan
 }
 
 func isPureASCII(s string) bool {
@@ -384,7 +385,11 @@ func RegexImpl(left func(string) any, right func(any) any, source string, flags 
 	if dfa == nil {
 		searchDFA = compileUnanchoredASCIIDFA(dfaSource, canonicalFlags)
 	}
-	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), re2: re2, dfa: dfa, searchDFA: searchDFA})
+	var linearCaptures *linearCapturePlan
+	if re2 != nil {
+		linearCaptures = compileLinearASCIICaptures(source, canonicalFlags)
+	}
+	return right(&GoRegex{Re: re, Global: seen['g'], Flags: canonicalFlags, Source: source, names: names, cst: cst, cstPrefix: regexCSTPrefix(cst), re2: re2, dfa: dfa, searchDFA: searchDFA, linearCaptures: linearCaptures})
 }
 
 // Only these exact, Unicode-only lexer expressions use Go's linear engine.
@@ -1114,7 +1119,353 @@ func regexReplace(r *GoRegex, s string, replacement func(*regexp2.Match, []rune)
 }
 
 func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func([]any) string, s string) string {
-	if r.re2 != nil && r.Re.MatchTimeout == time.Second && isPureASCII(s) {
+	if res, ok := r.ReplaceBySpan(s, func(src string, spans []int) string {
+		nGroups := len(spans)/2 - 1
+		groups := make([]any, nGroups)
+		for g := 1; g <= nGroups; g++ {
+			lo, hi := spans[2*g], spans[2*g+1]
+			if lo < 0 {
+				groups[g-1] = nothing
+			} else {
+				groups[g-1] = just(src[lo:hi])
+			}
+		}
+		return f(src[spans[0]:spans[1]])(groups)
+	}); ok {
+		return res
+	}
+	return regexReplace(r, s, func(m *regexp2.Match, _ []rune) string {
+		return f(regexString(m.Runes()))(regexGroups(m, just, nothing)[1:])
+	})
+}
+
+type linearCaptureStep struct {
+	isLit     bool
+	lit       string
+	set       asciiByteSet
+	min       int
+	max       int // -1 means unbounded
+	startCaps uint16
+	endCaps   uint16
+}
+
+type linearCapturePlan struct {
+	steps         []linearCaptureStep
+	nGroups       int
+	firstBytes    asciiByteSet
+	hasSingleByte bool
+	firstByte     byte
+}
+
+func compileLinearASCIICaptures(source, flags string) *linearCapturePlan {
+	if flags != "" && flags != "g" && flags != "u" && flags != "gu" {
+		return nil
+	}
+	if !hasOnlyJSIdenticalEscapes(source, strings.Contains(flags, "u")) {
+		return nil
+	}
+	parsed, err := syntax.Parse(source, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	var steps []linearCaptureStep
+	maxCap := 0
+	var seenCaps uint16
+	var appendNode func(re *syntax.Regexp, activeCap int) bool
+	extractClass := func(re *syntax.Regexp) (asciiByteSet, bool) {
+		var bs asciiByteSet
+		if re.Flags&syntax.FoldCase != 0 {
+			return bs, false
+		}
+		switch re.Op {
+		case syntax.OpLiteral:
+			if len(re.Rune) != 1 || re.Rune[0] < 0 || re.Rune[0] >= 128 {
+				return bs, false
+			}
+			bs.set(byte(re.Rune[0]))
+			return bs, true
+		case syntax.OpCharClass:
+			if len(re.Rune) == 0 || len(re.Rune)%2 != 0 {
+				return bs, false
+			}
+			for i := 0; i < len(re.Rune); i += 2 {
+				lo, hi := re.Rune[i], re.Rune[i+1]
+				if lo < 0 || hi >= 128 || lo > hi {
+					return bs, false
+				}
+				for r := lo; r <= hi; r++ {
+					bs.set(byte(r))
+				}
+			}
+			return bs, true
+		default:
+			return bs, false
+		}
+	}
+	appendNode = func(re *syntax.Regexp, activeCap int) bool {
+		if re.Flags&syntax.FoldCase != 0 || re.Flags&syntax.NonGreedy != 0 {
+			return false
+		}
+		switch re.Op {
+		case syntax.OpConcat:
+			for _, sub := range re.Sub {
+				if !appendNode(sub, activeCap) {
+					return false
+				}
+			}
+			return true
+		case syntax.OpCapture:
+			if len(re.Sub) != 1 || activeCap != 0 || re.Cap <= 0 || re.Cap > 15 {
+				return false
+			}
+			bit := uint16(1) << uint(re.Cap)
+			if seenCaps&bit != 0 {
+				return false
+			}
+			seenCaps |= bit
+			if re.Cap > maxCap {
+				maxCap = re.Cap
+			}
+			startIdx := len(steps)
+			if !appendNode(re.Sub[0], re.Cap) {
+				return false
+			}
+			if len(steps) == startIdx {
+				return false
+			}
+			steps[startIdx].startCaps |= bit
+			steps[len(steps)-1].endCaps |= bit
+			return true
+		case syntax.OpLiteral:
+			if len(re.Rune) == 0 {
+				return false
+			}
+			buf := make([]byte, len(re.Rune))
+			for i, r := range re.Rune {
+				if r < 0 || r >= 128 {
+					return false
+				}
+				buf[i] = byte(r)
+			}
+			var bs asciiByteSet
+			bs.set(buf[0])
+			steps = append(steps, linearCaptureStep{
+				isLit: true,
+				lit:   string(buf),
+				set:   bs,
+				min:   len(buf),
+				max:   len(buf),
+			})
+			return true
+		case syntax.OpCharClass:
+			bs, ok := extractClass(re)
+			if !ok {
+				return false
+			}
+			steps = append(steps, linearCaptureStep{set: bs, min: 1, max: 1})
+			return true
+		case syntax.OpPlus:
+			if len(re.Sub) != 1 {
+				return false
+			}
+			bs, ok := extractClass(re.Sub[0])
+			if !ok {
+				return false
+			}
+			steps = append(steps, linearCaptureStep{set: bs, min: 1, max: -1})
+			return true
+		case syntax.OpStar:
+			if len(re.Sub) != 1 {
+				return false
+			}
+			bs, ok := extractClass(re.Sub[0])
+			if !ok {
+				return false
+			}
+			steps = append(steps, linearCaptureStep{set: bs, min: 0, max: -1})
+			return true
+		case syntax.OpQuest:
+			if len(re.Sub) != 1 {
+				return false
+			}
+			bs, ok := extractClass(re.Sub[0])
+			if !ok {
+				return false
+			}
+			steps = append(steps, linearCaptureStep{set: bs, min: 0, max: 1})
+			return true
+		case syntax.OpRepeat:
+			if len(re.Sub) != 1 || re.Min < 0 {
+				return false
+			}
+			bs, ok := extractClass(re.Sub[0])
+			if !ok {
+				return false
+			}
+			steps = append(steps, linearCaptureStep{set: bs, min: re.Min, max: re.Max})
+			return true
+		default:
+			return false
+		}
+	}
+	if !appendNode(parsed, 0) || len(steps) == 0 || maxCap == 0 {
+		return nil
+	}
+	// Verify every capture 1..maxCap was seen and step 0 is non-nullable.
+	for c := 1; c <= maxCap; c++ {
+		if seenCaps&(uint16(1)<<uint(c)) == 0 {
+			return nil
+		}
+	}
+	if steps[0].min <= 0 {
+		return nil
+	}
+	// Soundness check: every variable-length step must have a byte set disjoint
+	// from the first-byte set of all following steps up to the next required step.
+	for i := 0; i < len(steps); i++ {
+		if steps[i].max == steps[i].min {
+			continue
+		}
+		var follow asciiByteSet
+		for j := i + 1; j < len(steps); j++ {
+			follow = follow.union(steps[j].set)
+			if steps[j].min > 0 {
+				break
+			}
+		}
+		if steps[i].set.overlaps(follow) {
+			return nil
+		}
+	}
+	p := &linearCapturePlan{
+		steps:      steps,
+		nGroups:    maxCap,
+		firstBytes: steps[0].set,
+	}
+	if steps[0].isLit {
+		p.hasSingleByte = true
+		p.firstByte = steps[0].lit[0]
+	}
+	return p
+}
+
+func (p *linearCapturePlan) matchAt(s string, pos int, spans []int) (end int, failStep int, failCur int, ok bool) {
+	cur := pos
+	n := len(s)
+	for i := range p.steps {
+		st := &p.steps[i]
+		if st.startCaps != 0 {
+			for m := st.startCaps; m != 0; {
+				bit := m & -m
+				m ^= bit
+				c := 0
+				for t := bit; t > 1; t >>= 1 {
+					c++
+				}
+				spans[2*c] = cur
+			}
+		}
+		if st.isLit {
+			l := len(st.lit)
+			if cur+l > n || s[cur:cur+l] != st.lit {
+				return 0, i, cur, false
+			}
+			cur += l
+		} else {
+			start := cur
+			limit := n
+			if st.max >= 0 && start+st.max < limit {
+				limit = start + st.max
+			}
+			for cur < limit && st.set.has(s[cur]) {
+				cur++
+			}
+			if cur-start < st.min {
+				return 0, i, cur, false
+			}
+		}
+		if st.endCaps != 0 {
+			for m := st.endCaps; m != 0; {
+				bit := m & -m
+				m ^= bit
+				c := 0
+				for t := bit; t > 1; t >>= 1 {
+					c++
+				}
+				spans[2*c+1] = cur
+			}
+		}
+	}
+	spans[0] = pos
+	spans[1] = cur
+	return cur, -1, cur, true
+}
+
+func (r *GoRegex) ReplaceBySpan(s string, cb func(s string, spans []int) string) (string, bool) {
+	if r.Re.MatchTimeout != time.Second || !isPureASCII(s) {
+		return "", false
+	}
+	if p := r.linearCaptures; p != nil {
+		var spanBuf [32]int
+		spans := spanBuf[:2*(p.nGroups+1)]
+		var b strings.Builder
+		matched := false
+		outASCII := true
+		lastEnd := 0
+		pos := 0
+		n := len(s)
+		step0UnboundedClass := !p.steps[0].isLit && p.steps[0].max < 0
+		for pos < n {
+			if p.hasSingleByte {
+				idx := strings.IndexByte(s[pos:], p.firstByte)
+				if idx < 0 {
+					break
+				}
+				pos += idx
+			} else {
+				for pos < n && !p.firstBytes.has(s[pos]) {
+					pos++
+				}
+				if pos >= n {
+					break
+				}
+			}
+			mEnd, failStep, failCur, ok := p.matchAt(s, pos, spans)
+			if !ok {
+				if failStep == 1 && step0UnboundedClass && failCur > pos {
+					pos = failCur
+				} else {
+					pos++
+				}
+				continue
+			}
+			if !matched {
+				b.Grow(n)
+				matched = true
+			}
+			b.WriteString(s[lastEnd:pos])
+			rep := cb(s, spans)
+			if outASCII && !isPureASCII(rep) {
+				outASCII = false
+			}
+			b.WriteString(rep)
+			lastEnd = mEnd
+			pos = mEnd
+			if !r.Global {
+				break
+			}
+		}
+		if !matched {
+			return s, true
+		}
+		b.WriteString(s[lastEnd:])
+		out := b.String()
+		if outASCII {
+			return out, true
+		}
+		return regexString(regexRunes(out, false)), true
+	}
+	if r.re2 != nil {
 		var allLocs [][]int
 		if r.Global {
 			allLocs = r.re2.FindAllStringSubmatchIndex(s, -1)
@@ -1122,25 +1473,15 @@ func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func
 			allLocs = [][]int{loc}
 		}
 		if len(allLocs) == 0 {
-			return s
+			return s, true
 		}
-		nGroups := r.re2.NumSubexp()
 		var b strings.Builder
 		b.Grow(len(s))
 		end := 0
 		outASCII := true
 		for _, loc := range allLocs {
 			b.WriteString(s[end:loc[0]])
-			groups := make([]any, nGroups)
-			for g := 1; g <= nGroups; g++ {
-				lo, hi := loc[2*g], loc[2*g+1]
-				if lo < 0 {
-					groups[g-1] = nothing
-				} else {
-					groups[g-1] = just(s[lo:hi])
-				}
-			}
-			rep := f(s[loc[0]:loc[1]])(groups)
+			rep := cb(s, loc)
 			if outASCII && !isPureASCII(rep) {
 				outASCII = false
 			}
@@ -1150,13 +1491,11 @@ func _ReplaceBy(just func(any) any, nothing any, r *GoRegex, f func(string) func
 		b.WriteString(s[end:])
 		out := b.String()
 		if outASCII {
-			return out
+			return out, true
 		}
-		return regexString(regexRunes(out, false))
+		return regexString(regexRunes(out, false)), true
 	}
-	return regexReplace(r, s, func(m *regexp2.Match, _ []rune) string {
-		return f(regexString(m.Runes()))(regexGroups(m, just, nothing)[1:])
-	})
+	return "", false
 }
 
 func (r *GoRegex) ReplaceFast(replacement, s string) string {

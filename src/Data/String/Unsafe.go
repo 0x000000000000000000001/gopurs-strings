@@ -1,11 +1,14 @@
+package unsafe
+
 import "unicode/utf8"
 
 // This module's FFI is emitted independently of Data.String.CodeUnits.
-func unsafeUnitAt(str string, idx int) (string, bool) {
+func unsafeUnitAt(str string, idx int64) (string, bool) {
 	if idx < 0 {
 		return "", false
 	}
-	for i, unit := 0, 0; i < len(str); {
+	var unit int64
+	for i := 0; i < len(str); {
 		r, size := utf8.DecodeRuneInString(str[i:])
 		if size == 1 && i+2 < len(str) && str[i] == 0xed && str[i+1] >= 0xa0 && str[i+1] <= 0xbf && str[i+2]&0xc0 == 0x80 {
 			r, size = rune(str[i]&0x0f)<<12|rune(str[i+1]&0x3f)<<6|rune(str[i+2]&0x3f), 3
@@ -28,19 +31,14 @@ func unsafeUnitAt(str string, idx int) (string, bool) {
 	return "", false
 }
 
-func CharAt(i interface{}) interface{} {
-	return func(s interface{}) interface{} {
-		str := gopurs_runtime.Unbox[string](s)
-		idx := gopurs_runtime.Unbox[int](i)
-		if char, ok := unsafeUnitAt(str, idx); ok {
-			return char
-		}
-		panic("Data.String.Unsafe.charAt: Invalid index.")
+func CharAt(idx int64, str string) string {
+	if char, ok := unsafeUnitAt(str, idx); ok {
+		return char
 	}
+	panic("Data.String.Unsafe.charAt: Invalid index.")
 }
 
-func Char(s interface{}) interface{} {
-	str := gopurs_runtime.Unbox[string](s)
+func Char(str string) string {
 	if char, ok := unsafeUnitAt(str, 0); ok && char == str {
 		return char
 	}

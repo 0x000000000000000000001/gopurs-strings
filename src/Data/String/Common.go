@@ -1,4 +1,7 @@
+package common
+
 import (
+	// Uses gopurs_runtime packed-string metadata helpers for cached UTF-16 length on joined strings.
 	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 	"unsafe"

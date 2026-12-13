@@ -16,7 +16,7 @@ const work=mkdtempSync(join(tmpdir(),'gopurs-regex-bench-'));
 try{
  for(const [name,source] of variants){
   const dir=join(work,name);mkdirSync(dir);
-  writeFileSync(join(dir,'regex.go'),source);
+  writeFileSync(join(dir,'regex.go'),source.replace(/^package\s+\w+/m,'package regex'));
   for(const [src,dest] of [['regex-bench_test.go','regex_test.go'],['regex-go.mod','go.mod'],['regex-go.sum','go.sum']])copyFileSync(fileURLToPath(new URL(src,import.meta.url)),join(dir,dest));
   copyFileSync(lexer,join(dir,'Lexer.purs'));
   execFileSync('go',['test','-mod=readonly','-c','-o','bench'],{cwd:dir,stdio:'inherit'});

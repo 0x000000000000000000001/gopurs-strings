@@ -1,6 +1,7 @@
-package CodePoints
+package codepoints
 
 import (
+	// Uses gopurs_runtime SIMD/WTF-8 code-point scanning fast paths.
 	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 	"unicode/utf8"

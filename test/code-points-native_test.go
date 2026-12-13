@@ -1,4 +1,4 @@
-package CodePoints
+package codepoints
 
 import (
 	"encoding/hex"

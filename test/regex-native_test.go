@@ -1,4 +1,4 @@
-package Regex
+package regex
 
 import (
 	"encoding/json"

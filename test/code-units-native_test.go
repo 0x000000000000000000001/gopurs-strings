@@ -83,7 +83,7 @@ func TestCodeUnitsAgainstJavaScript(t *testing.T) {
 			input := decodeHex(t, c.Input)
 			justS := func(s string) any { return s }
 			justI := func(i int) any { return i }
-			check(t, "length", Length(r.Str(input)), c.Length)
+			check(t, "length", int(Length(r.Str(input))), c.Length)
 			check(t, "toChar", maybeStringHex(_ToChar(justS, nil, input)), c.Char)
 			check(t, "unsafe char", callUnsafe(func() any { return Char(input) }), c.UnsafeChar)
 			chars := ToCharArray(input)
@@ -102,7 +102,7 @@ func TestCodeUnitsAgainstJavaScript(t *testing.T) {
 			check(t, "TAST CharLiteral", maybeStringHex(literal), c.Char)
 			for _, i := range c.Indices {
 				check(t, "charAt", maybeStringHex(_CharAt(justS, nil, i.Index, input)), i.Char)
-				check(t, "unsafe charAt", callUnsafe(func() any { return CharAt(i.Index).(func(any) any)(input) }), i.UnsafeAt)
+				check(t, "unsafe charAt", callUnsafe(func() any { return CharAt(int64(i.Index), input) }), i.UnsafeAt)
 				check(t, "take", hex.EncodeToString([]byte(Take(i.Index, input))), i.Take)
 				check(t, "drop", hex.EncodeToString([]byte(Drop(i.Index, input))), i.Drop)
 				split := SplitAt(i.Index, input)
@@ -149,7 +149,7 @@ func decodedUnitLength(s string) int {
 func TestLengthMatchesDecoding(t *testing.T) {
 	compare := func(s string) {
 		t.Helper()
-		if got, want := Length(r.Str(s)), decodedUnitLength(s); got != want {
+		if got, want := Length(r.Str(s)), int64(decodedUnitLength(s)); got != want {
 			t.Fatalf("length of %x: got %d, want %d", s, got, want)
 		}
 	}
@@ -182,14 +182,14 @@ func TestLengthAndIndexOfScanBoundaries(t *testing.T) {
 			for _, middle := range []string{"", "é", "😀", "é😀", "\xed\xa0\x80", "\xed\xbf\xbf", "\xf0\x80\x80"} {
 				prefix := strings.Repeat("a", before) + middle + strings.Repeat("b", after)
 				want := before + decodedUnitLength(middle) + after
-				check(t, "length across ASCII word boundary", Length(r.Str(prefix)), want)
+				check(t, "length across ASCII word boundary", Length(r.Str(prefix)), int64(want))
 				check(t, "indexOf across ASCII word boundary", _IndexOf(just, nil, "needle", prefix+"needle"), want)
 			}
 		}
 	}
 }
 
-var unitBenchmarkResult int
+var unitBenchmarkResult int64
 var indexBenchmarkResult any
 var joinedBenchmarkResult r.Value
 
@@ -207,12 +207,12 @@ func TestJoinedCodeUnitsMetadata(t *testing.T) {
 		want := strings.Join(tc.parts, tc.separator)
 		value := JoinWith(tc.separator, tc.parts)
 		check(t, "joined bytes", value.StrVal(), want)
-		check(t, "joined length", Length(value), decodedUnitLength(want))
+		check(t, "joined length", Length(value), int64(decodedUnitLength(want)))
 		units, ok := r.CachedStringCodeUnits(value)
 		if !ok || units != decodedUnitLength(want) {
 			t.Fatalf("missing or incorrect joined length: %x", want)
 		}
-		check(t, "metadata through generic FFI", Length(r.Box(any(value))), units)
+		check(t, "metadata through generic FFI", Length(r.Box(any(value))), int64(units))
 	}
 }
 
@@ -224,11 +224,11 @@ func BenchmarkJoinedCodeUnits(b *testing.B) {
 	for _, variant := range []struct {
 		name   string
 		join   func(string, []string) r.Value
-		length func(r.Value) int
+		length func(r.Value) int64
 	}{
 		{"without-metadata", func(sep string, values []string) r.Value {
 			return r.Str(strings.Join(values, sep))
-		}, func(value r.Value) int { return r.CountStringCodeUnits(value.StrVal()) }},
+		}, func(value r.Value) int64 { return int64(r.CountStringCodeUnits(value.StrVal())) }},
 		{"with-metadata", JoinWith, Length},
 	} {
 		for _, reads := range []int{0, 1, 10} {

@@ -1,4 +1,7 @@
+package codeunits
+
 import (
+	// Uses gopurs_runtime packed-string metadata and SIMD UTF-16 code-unit scan fast paths.
 	gopurs_runtime "gopurs/output/gopurs_runtime"
 	"strings"
 	"unicode/utf16"
